@@ -32,17 +32,12 @@ export class IngestController {
 
             const hitData = {
                 ...req.body,
+                correlationId: req.body?.correlationId || req.get('x-correlation-id') || req.get('x-request-id'),
                 clientId: req.client._id,
                 apiKeyId: req.apiKey._id,
                 ip: req.ip || req.connection.remoteAddress,
                 userAgent: req.headers['user-agent'] || ''
             };
-
-            logger.debug('Ingest: Hit data prepared', {
-                clientId: req.client._id,
-                endpoint: hitData.endpoint,
-                method: hitData.method
-            });
 
             const result = await this.ingestService.ingestApiHit(hitData);
 

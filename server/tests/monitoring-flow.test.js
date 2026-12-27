@@ -129,12 +129,48 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         assert.equal(await verify(revision), 0);
 
         await request('alerts/rules', { name: 'private', metric: 'error_count', operator: '>', threshold: 10, windowMinutes: 5 });
+        assert.equal((await fetch(origin + '/api/errors')).status, 401);
+        const { items: [group] } = await request('errors');
+        assert.equal(group.latest.name, 'HTTP 500');
+        assert.equal(group.occurrences, 1);
+        const detail = await request('errors/' + group.groupId);
+        assert.equal(detail.samples[0].correlationId, result.eventId);
+        assert.equal((await request('errors/requests/' + result.eventId)).length, 1);
         const other = new mongoose.Types.ObjectId();
         await db.collection('clients').insertOne({ _id: other, name: 'Other', slug: 'other', isActive: true });
         await db.collection('users').insertOne({ username: 'otheruser', email: 'otheruser@example.invalid', password: await bcrypt.hash(password, 4),
             role: 'client_admin', clientId: other, isActive: true, isApproved: true, approvalStatus: 'approved',
             permissions: { canViewAnalytics: true } });
+        const viewer = await db.collection('users').insertOne({ username: 'devuser', email: 'dev@example.invalid',
+            password: await bcrypt.hash(password, 4), role: 'client_viewer', clientId, isActive: true,
+            isApproved: true, approvalStatus: 'approved', permissions: { canViewAnalytics: true } });
+        const patch = body => fetch(origin + '/api/errors/' + group.groupId, {
+            method: 'PATCH', headers: { 'content-type': 'application/json', authorization: 'Bearer ' + token },
+            body: JSON.stringify(body),
+        });
+        assert.equal((await patch({ status: 'unknown' })).status, 400);
+        assert.equal((await patch({})).status, 400);
+        const assigneeId = String(viewer.insertedId);
+        const outsider = await db.collection('users').findOne({ username: 'otheruser' });
+        assert.equal((await patch({ assigneeId: String(outsider._id) })).status, 400);
+        assert.equal((await patch({ assigneeId, status: 'investigating' })).status, 200);
+        const assigned = (await request('errors')).items[0];
+        assert.equal(assigned.assigneeId, assigneeId);
+        assert.equal(assigned.status, 'investigating');
+        assert.equal((await patch({ status: 'resolved', assigneeId: null })).status, 200);
+        assert.equal((await request('errors')).items[0].status, 'resolved');
+        token = (await request('auth/login', { username: 'devuser', password })).token;
+        assert.equal((await request('errors')).canManage, false);
+        assert.equal((await patch({ status: 'open' })).status, 403);
+        await db.collection('users').updateOne({ _id: viewer.insertedId }, { $set: { 'permissions.canViewAnalytics': false } });
+        assert.equal((await fetch(origin + '/api/errors', { headers: { authorization: 'Bearer ' + token } })).status, 403);
         token = (await request('auth/login', { username: 'otheruser', password })).token;
+        assert.deepEqual((await request('errors')).items, []);
+        assert.deepEqual(await request('errors/requests/' + result.eventId), []);
+        assert.equal((await patch({ status: 'open' })).status, 404);
+        assert.equal((await fetch(origin + '/api/errors?clientId=' + clientId, {
+            headers: { authorization: 'Bearer ' + token },
+        })).status, 403);
         for (const path of ['alerts/rules', 'alerts/incidents', 'synthetics', 'journeys', 'journeys/' + journey.id + '/runs']) {
             assert.deepEqual(await request(path + '?clientId=' + clientId), [], path);
         }

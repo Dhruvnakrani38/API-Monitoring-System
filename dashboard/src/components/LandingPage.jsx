@@ -3,7 +3,8 @@ import { Activity, Check, Code2, Copy, LogIn, ShieldCheck, UserRoundPlus } from 
 import styles from '../styles/modules/LandingPage.module.scss';
 
 const signalBars = [28, 42, 34, 58, 45, 72, 49, 64, 38, 82, 54, 69, 44, 90, 57, 73, 48, 62, 39, 77, 52, 68, 43, 84];
-const middlewareSnippet = `// monitoring.js
+export const middlewareSnippet = String.raw`// monitoring.js
+const { randomUUID } = require('node:crypto');
 const axios = require('axios');
 
 function monitoringMiddleware(options = {}) {
@@ -12,58 +13,61 @@ function monitoringMiddleware(options = {}) {
         url = process.env.PULSEWATCH_URL || 'http://localhost:5000',
         endpoint: configuredEndpoint = process.env.MONITORING_ENDPOINT,
         serviceName = process.env.PULSEWATCH_SERVICE_NAME || 'my-api',
+        release = process.env.PULSEWATCH_RELEASE,
+        version = process.env.PULSEWATCH_VERSION,
         timeout = Number(process.env.PULSEWATCH_TIMEOUT_MS || 15000),
         enabled = process.env.MONITORING_ENABLED !== 'false',
-        enableLogging = process.env.MONITORING_LOGGING === 'true',
         ignore = [],
     } = options;
-    const endpoint = configuredEndpoint || (url.replace(/\\/+$/, '') + '/api/hit');
-
+    const endpoint = configuredEndpoint || (url.replace(/\/+$/, '') + '/api/hit');
     if (!enabled || !apiKey) return (req, res, next) => next();
 
     return (req, res, next) => {
         if (ignore.includes(req.path)) return next();
-
+        const id = req.get('x-correlation-id') || req.get('x-request-id');
+        const correlationId = /^[a-z0-9][a-z0-9_.:+-]{0,99}$/i.test(id || '') ? id : randomUUID();
+        res.setHeader('X-Correlation-ID', correlationId);
         const startedAt = Date.now();
-        const originalEnd = res.end;
-
-        res.end = function (...args) {
+        res.once('finish', () => {
+            const error = res.locals.pulsewatchError;
             const data = {
-                serviceName,
-                endpoint: req.path,
-                method: req.method,
-                statusCode: res.statusCode,
+                serviceName, release, version, correlationId, error,
+                endpoint: req.path, method: req.method, statusCode: res.statusCode,
                 latencyMs: Date.now() - startedAt,
-                ip: req.ip || req.socket?.remoteAddress || 'unknown',
-                userAgent: req.get('User-Agent') || 'unknown',
+                userId: error || res.statusCode >= 400 ? req.user?.id : undefined,
             };
-
             setImmediate(() => axios.post(endpoint, data, {
-                headers: { 'x-api-key': apiKey },
-                timeout,
-            }).catch((error) => {
-                if (enableLogging) console.error('PlusWatch monitoring failed:', error.message);
+                headers: { 'x-api-key': apiKey }, timeout, maxRedirects: 0,
+            }).catch(() => {
+                if (process.env.MONITORING_LOGGING === 'true') console.error('Monitoring failed');
             }));
-
-            return originalEnd.apply(res, args);
-        };
-
+        });
         next();
     };
 }
 
-module.exports = monitoringMiddleware;
+monitoringMiddleware.captureError = (err, req, res, next) => {
+    res.locals.pulsewatchError = {
+        name: err.name, code: err.code,
+        // Only include a message that your application marks safe for monitoring.
+        message: err.publicMessage,
+        stack: err.stack?.split('\n').filter(line => /^\s*at /.test(line)).slice(0, 24).join('\n'),
+    };
+    next(err);
+};
 
-// server.js
+module.exports = monitoringMiddleware;`;
+
+const setupSnippet = `// server.js
 const express = require('express');
 const monitoringMiddleware = require('./monitoring');
 const app = express();
 
 app.use(express.json());
-// Configure this only when your deployment uses a known proxy.
-// app.set('trust proxy', 1);
 app.use(monitoringMiddleware({ ignore: ['/api/health', '/api/hit'] }));
-app.get('/api/health', (req, res) => res.json({ ok: true }));`;
+// Register application routes here.
+app.use(monitoringMiddleware.captureError);
+// Register your final Express error handler here.`;
 
 // Ye public entry screen ko login aur signup ke existing views se jodta hai.
 function LandingPage({ onLogin, onSignup }) {
@@ -146,8 +150,10 @@ function LandingPage({ onLogin, onSignup }) {
                     </button>
                 </div>
                 <div className={styles.codeFrame}>
-                    <div className={styles.codeLabel}><Code2 aria-hidden="true" /> monitoring.js + server.js</div>
+                    <div className={styles.codeLabel}><Code2 aria-hidden="true" /> monitoring.js</div>
                     <pre><code>{middlewareSnippet}</code></pre>
+                    <div className={styles.codeLabel}><Code2 aria-hidden="true" /> server.js</div>
+                    <pre><code>{setupSnippet}</code></pre>
                 </div>
                 <div className={styles.guideDetails}>
                     <div className={styles.guideColumn}>
@@ -156,7 +162,8 @@ function LandingPage({ onLogin, onSignup }) {
                             <li>Register your API client and wait for admin approval. Copy the revealed API key only after approval.</li>
                             <li>Create a server-side <code>.env</code> file and add <code>PULSEWATCH_URL=http://localhost:5000</code>, <code>PULSEWATCH_API_KEY=your_approved_key</code>, and <code>PULSEWATCH_SERVICE_NAME=my-api</code>.</li>
                             <li>Create <code>monitoring.js</code> with the code above and install its dependency with <code>npm install axios</code>.</li>
-                            <li>In <code>server.js</code>, call <code>express.json()</code> first and register <code>app.use(monitoringMiddleware())</code> before your route handlers.</li>
+                            <li>In <code>server.js</code>, call <code>express.json()</code> first and register <code>app.use(monitoringMiddleware())</code> before your route handlers. Register <code>monitoringMiddleware.captureError</code> after routes and before your error handler.</li>
+                            <li>Set <code>PULSEWATCH_RELEASE</code> and <code>PULSEWATCH_VERSION</code> to identify deployments. Use an opaque <code>req.user.id</code> for affected-user counts and an optional safe <code>err.publicMessage</code> for debugging.</li>
                             <li>Keep <code>.env</code> and the API key on the server. Never commit them or place the key in browser code.</li>
                             <li>If your API runs behind a known reverse proxy or load balancer, configure Express <code>trust proxy</code> for that deployment so recorded client IPs are accurate. Do not enable it blindly.</li>
                             <li>Restart your API and send a request. New hits will appear in the client dashboard after processing.</li>

@@ -21,6 +21,10 @@ Open [the dashboard](http://127.0.0.1:5173/). Sign in as **localadmin** with the
 
 The local dashboard build uses the loopback API. Containers address each other by Compose name. Checks can target `http://demo:3002` and `http://api:5000`. Webhooks can target `http://inbox:5070`. The inbox accepts the paths `/slack`, `/discord` and `/webhook`. Do not put external credentials or customer data in this stack.
 
+## Error tracking
+
+Open [Errors](http://127.0.0.1:5173/errors) and run `node --env-file=.env.pwlocal scripts/verify-local.mjs --errors` to generate and verify two simulated failures. See the [debugging guide](ERROR_TRACKING.md) for setup, filtering and retention.
+
 ## Local management and database connections
 
 Run `node --env-file=.env.pwlocal server/scripts/verify-local-services.mjs` from the project root with the server dependencies installed. It signs in to both management apps and reads from both databases. The password names below refer to the private file `.env.pwlocal`.

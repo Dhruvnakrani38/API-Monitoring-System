@@ -14,6 +14,7 @@ const OverviewPage = lazy(() => import('./pages/OverviewPage').then(m => ({ defa
 const SettingsPage = lazy(() => import('./pages/SettingsPage').then(m => ({ default: m.SettingsPage })));
 const PendingApprovalsPage = lazy(() => import('./pages/PendingApprovalsPage').then(m => ({ default: m.PendingApprovalsPage })));
 const TeamPage = lazy(() => import('./pages/TeamPage').then(m => ({ default: m.TeamPage })));
+const ErrorsPage = lazy(() => import('./pages/ErrorsPage').then(m => ({ default: m.ErrorsPage })));
 const AlertsPage = lazy(() => import('./pages/AlertsPage').then(m => ({ default: m.AlertsPage })));
 const SyntheticPage = lazy(() => import('./pages/SyntheticPage').then(m => ({ default: m.SyntheticPage })));
 const JourneysPage = lazy(() => import('./pages/JourneysPage').then(m => ({ default: m.JourneysPage })));
@@ -119,6 +120,7 @@ function AuthGate() {
                     <Route path="/" element={<OverviewPage currentUser={currentUser} />} />
                     <Route path="/approvals" element={currentUser?.role === 'super_admin' ? <PendingApprovalsPage /> : <Navigate to="/" replace />} />
                     <Route path="/team" element={currentUser?.role === 'client_admin' ? <TeamPage currentUser={currentUser} /> : <Navigate to="/" replace />} />
+                    <Route path="/errors" element={<ErrorsPage currentUser={currentUser} />} />
                     <Route path="/alerts" element={<AlertsPage currentUser={currentUser} />} />
                     <Route path="/synthetics" element={<SyntheticPage currentUser={currentUser} />} />
                     <Route path="/journeys" element={<JourneysPage currentUser={currentUser} />} />

@@ -36,6 +36,43 @@ assert.ok(ready.ready && ready.checks.rabbitMQ.consumers >= 2);
 assert.match(await (await fetch('http://127.0.0.1:5173/')).text(), /id="root"/);
 token = (await request('auth/login', { username: 'localadmin', password })).token;
 assert.ok(token);
+if (process.argv.includes('--errors')) {
+    const id = 'demo-' + randomUUID();
+    const failure = demo.replace('endpoint-1', 'diagnostic-error');
+    for (const target of [demo, failure, failure]) {
+        const result = await fetch(target, { headers: { 'x-request-id': id }, redirect: 'error', signal: AbortSignal.timeout(6000) });
+        assert.equal(result.status, target === demo ? 200 : 500);
+        assert.equal(result.headers.get('x-correlation-id'), id);
+        await result.text();
+    }
+    const filters = '?serviceName=demo-api&range=1h&category=Database&version=1.0.0&release=local-demo&correlationId=' + id;
+    await until(async () => (await request('errors' + filters)).occurrences >= 2 &&
+        (await request('errors/requests/' + id)).length >= 3);
+    const list = await request('errors' + filters);
+    assert.equal(list.groups, 1);
+    const [group] = list.items;
+    assert.equal(group.occurrences, 2);
+    assert.equal(group.affectedUsers, 1);
+    assert.ok(Date.parse(group.lastSeen) >= Date.parse(group.firstSeen));
+    const detail = await request('errors/' + group.groupId + filters);
+    assert.equal(detail.samples.length, 2);
+    assert.equal(detail.frequency.length, 24);
+    assert.equal(detail.frequency.reduce((total, n) => total + n, 0), 2);
+    assert.equal(detail.releases[0].count, 2);
+    for (const sample of detail.samples) {
+        assert.equal(sample.name, 'DatabaseTimeoutError');
+        assert.equal(sample.database, 'PostgreSQL');
+        assert.equal(sample.reason, 'Timeout');
+        assert.ok(sample.frames.some(frame => frame.file === 'server.js' && frame.line > 0));
+        assert.equal(sample.correlationId, id);
+    }
+    const linked = await request('errors/requests/' + id);
+    assert.deepEqual(linked.map(row => row.statusCode).sort(), [200, 500, 500]);
+    assert.doesNotMatch(JSON.stringify([list, detail, linked]), /demo-shopper|userKey|apiKeyId/);
+    console.log('Verified two simulated errors, one affected user, time buckets, release, stack and three linked requests.');
+    console.log('http://127.0.0.1:5173/errors  Correlation ID ' + id);
+    process.exit(0);
+}
 const checks = await request('synthetics');
 if (!checks.some(c => c.name === 'Local demo availability')) {
     await request('synthetics', { name: 'Local demo availability', url, intervalSeconds: 60 });

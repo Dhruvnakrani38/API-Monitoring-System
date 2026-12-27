@@ -1,6 +1,7 @@
 // Ye analytics queries ke cache keys ko ek shared object mein rakhta hai.
 export const QUERY_KEYS = {
     DASHBOARD: ['dashboard'],
+    ERRORS: ['errors'],
     STATS: ['stats'],
     TOP_ENDPOINTS: ['topEndpoints'],
     TIME_SERIES: ['timeSeries'],

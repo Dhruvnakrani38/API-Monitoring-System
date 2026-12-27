@@ -12,7 +12,9 @@ export function DashboardLayout({ children, onLogout, currentUser }) {
     const [sidebarOpen, setSidebarOpen] = useState(false);
     const { currentTheme } = useTheme();
     const queryClient = useQueryClient();
-    const isFetching = useIsFetching({ queryKey: QUERY_KEYS.DASHBOARD }) > 0;
+    const fetchingDashboard = useIsFetching({ queryKey: QUERY_KEYS.DASHBOARD });
+    const fetchingErrors = useIsFetching({ queryKey: QUERY_KEYS.ERRORS });
+    const isFetching = fetchingDashboard + fetchingErrors > 0;
     const { dataUpdatedAt } = useDashboardQuery({ notifyOnChangeProps: ['dataUpdatedAt'] });
 
     const lastUpdated = dataUpdatedAt
@@ -22,6 +24,7 @@ export function DashboardLayout({ children, onLogout, currentUser }) {
     // Dashboard query ko invalidate karke naya data fetch karwata hai.
     const handleRefresh = () => {
         queryClient.invalidateQueries({ queryKey: QUERY_KEYS.DASHBOARD });
+        queryClient.invalidateQueries({ queryKey: QUERY_KEYS.ERRORS });
     };
 
     const themeClass = currentTheme === 'purple' ? styles.themePurple : styles.themeLight;

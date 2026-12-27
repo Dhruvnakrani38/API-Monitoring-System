@@ -3,6 +3,7 @@ import { cn } from '../../lib/utils';
 import {
     Activity,
     BellRing,
+    Bug,
     Globe2,
     LayoutDashboard,
     Settings,
@@ -25,6 +26,7 @@ const navItems = [
         icon: ShieldCheck,
         description: 'Approve client registrations'
     },
+    { title: 'Errors', href: '/errors', icon: Bug, description: 'Investigate exceptions and failed requests' },
     {
         title: 'Alerts',
         href: '/alerts',

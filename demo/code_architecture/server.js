@@ -207,6 +207,17 @@ app.get('/', (req, res) => {
     });
 });
 
+// Local, deterministic test fixture. Does not contact a real database.
+if (process.env.PW_LOCAL_ONLY === '1') {
+    app.get('/api/demo/diagnostic-error', (req, res, next) => {
+        req.user = { id: 'demo-shopper' };
+        const failure = new Error('Demo query timed out');
+        failure.name = 'DatabaseTimeoutError';
+        failure.code = '57014';
+        next(failure);
+    });
+}
+
 // 404 handler
 app.use((req, res) => {
     res.status(404).json({
@@ -217,8 +228,9 @@ app.use((req, res) => {
 });
 
 // Error handler
+app.use(monitoringMiddleware.captureError);
 app.use((err, req, res, next) => {
-    console.error(err.stack);
+    console.error("Demo request failed", res.statusCode >= 400 ? res.statusCode : 500);
     res.status(500).json({
         success: false,
         message: 'Something went wrong!',

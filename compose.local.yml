@@ -104,6 +104,9 @@ services:
     working_dir: /demo
     command: node server.js
     environment:
+      PW_LOCAL_ONLY: "1"
+      PULSEWATCH_RELEASE: local-demo
+      PULSEWATCH_VERSION: "1.0.0"
       PULSEWATCH_URL: http://api:5000
       PULSEWATCH_API_KEY: ${PW_DEMO_KEY:?}
     networks: [default, loopback]

@@ -1,3 +1,4 @@
+import { capture, redact, endpointPath, serviceLabel } from '../../errors/diagnostics.js';
 import logger from '../../../shared/config/logger.js';
 import AppError from '../../../shared/utils/AppError.js';
 import { v4 as uuidv4 } from 'uuid';
@@ -24,18 +25,27 @@ export class IngestService {
         try {
             const { statusCode, latencyMs } = this.validateHitData(hitData);
 
+            const eventId = uuidv4();
+            if (typeof hitData.serviceName !== 'string' || typeof hitData.endpoint !== 'string') {
+                throw new AppError('Service and endpoint must be strings', 400);
+            }
+            const serviceName = serviceLabel(hitData.serviceName);
+            const endpoint = endpointPath(hitData.endpoint);
+            if (!serviceName || !endpoint) throw new AppError('Service and endpoint are required', 400);
+            const context = capture({ ...hitData, serviceName, endpoint }, statusCode, eventId);
             const event = {
-                eventId: uuidv4(),
+                eventId,
+                ...context,
                 timestamp: new Date(),
-                serviceName: hitData.serviceName,
-                endpoint: hitData.endpoint,
+                serviceName,
+                endpoint,
                 method: hitData.method.toUpperCase(),
                 statusCode,
                 latencyMs,
                 clientId: hitData.clientId,
                 apiKeyId: hitData.apiKeyId,
                 ip: hitData.ip || 'unknown',
-                userAgent: hitData.userAgent || '',
+                userAgent: redact(hitData.userAgent),
             }
 
             const published = await this.eventProducer.publishApiHit(event);
@@ -66,6 +76,7 @@ export class IngestService {
 
             return {
                 eventId: event.eventId,
+                correlationId: context.correlationId,
                 status: 'queued',
                 timestamp: event.timestamp,
             };
@@ -101,7 +112,7 @@ export class IngestService {
         const validMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'];
 
         if (typeof hitData.method !== 'string' || !validMethods.includes(hitData.method.toUpperCase())) {
-            throw new AppError(`Invalid HTTP methods: ${hitData.method} `, 400)
+            throw new AppError('Invalid HTTP method', 400)
         };
 
         // Keep decimal strings compatible, but reject partial parses and coercion of arrays or booleans.
