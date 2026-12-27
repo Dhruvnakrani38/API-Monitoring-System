@@ -1,63 +1,33 @@
-import http from 'http';
-import https from 'https';
-import logger from '../../../shared/config/logger.js';
-
+import { authorizeTarget } from '../../../shared/utils/outboundPolicy.js';
 export class NotificationDispatcher {
     constructor() {
         this.timeoutMs = 5000;
     }
 
-    async postJson(targetUrl, payload) {
-        if (!targetUrl) return { success: false, error: 'No URL provided' };
-
-        return new Promise((resolve) => {
-            try {
-                const parsedUrl = new URL(targetUrl);
-                const isHttps = parsedUrl.protocol === 'https:';
-                const client = isHttps ? https : http;
-                const bodyString = JSON.stringify(payload);
-
-                const req = client.request({
-                    hostname: parsedUrl.hostname,
-                    port: parsedUrl.port || (isHttps ? 443 : 80),
-                    path: parsedUrl.pathname + parsedUrl.search,
-                    method: 'POST',
-                    headers: {
-                        'Content-Type': 'application/json',
-                        'Content-Length': Buffer.byteLength(bodyString),
-                        'User-Agent': 'PulseWatch-Alert-Notifier/1.0',
-                    },
-                    timeout: this.timeoutMs,
-                }, (res) => {
-                    let data = '';
-                    res.on('data', chunk => { data += chunk; });
-                    res.on('end', () => {
-                        const success = res.statusCode >= 200 && res.statusCode < 300;
-                        resolve({ success, statusCode: res.statusCode, body: data });
-                    });
-                });
-
-                req.on('error', (err) => {
-                    resolve({ success: false, error: err.message });
-                });
-
-                req.on('timeout', () => {
-                    req.destroy();
-                    resolve({ success: false, error: 'Request timed out' });
-                });
-
-                req.write(bodyString);
-                req.end();
-            } catch (err) {
-                resolve({ success: false, error: err.message });
-            }
-        });
+    async postJson(targetUrl, payload, deliveryId) {
+        try {
+            authorizeTarget(targetUrl, 'POST', true);
+        } catch {
+            return { success: false, statusCode: 403 };
+        }
+        try {
+            const response = await fetch(targetUrl, {
+                method: 'POST', redirect: 'manual', signal: AbortSignal.timeout(this.timeoutMs),
+                headers: {
+                    'Content-Type': 'application/json',
+                    'User-Agent': 'PulseWatch-Alert-Notifier/1.0',
+                    ...(deliveryId && { 'Idempotency-Key': deliveryId }),
+                },
+                body: JSON.stringify(payload),
+            });
+            await response.body?.cancel().catch(() => {});
+            return { success: response.ok, statusCode: response.status };
+        } catch {
+            return { success: false, error: 'Notification request failed' };
+        }
     }
 
-    /**
-     * Dispatch rich alert to Slack Incoming Webhook
-     */
-    async sendSlack(webhookUrl, { rule, incident, status = 'triggered' }) {
+    async sendSlack(webhookUrl, { rule, incident, status = 'triggered', deliveryId }) {
         if (!webhookUrl) return;
         const isResolved = status === 'resolved';
         const color = isResolved ? '#2ecc71' : (rule.severity === 'critical' ? '#e74c3c' : '#f39c12');
@@ -97,17 +67,13 @@ export class NotificationDispatcher {
             ]
         };
 
-        const res = await this.postJson(webhookUrl, payload);
-        if (!res.success) {
-            logger.warn('Failed to dispatch Slack alert', { url: webhookUrl, error: res.error || res.body });
-        }
-        return res;
+        return this.postJson(webhookUrl, payload, deliveryId);
     }
 
     /**
      * Dispatch rich embed alert to Discord Webhook
      */
-    async sendDiscord(webhookUrl, { rule, incident, status = 'triggered' }) {
+    async sendDiscord(webhookUrl, { rule, incident, status = 'triggered', deliveryId }) {
         if (!webhookUrl) return;
         const isResolved = status === 'resolved';
         const color = isResolved ? 0x2ecc71 : (rule.severity === 'critical' ? 0xe74c3c : 0xf39c12);
@@ -133,17 +99,13 @@ export class NotificationDispatcher {
             ]
         };
 
-        const res = await this.postJson(webhookUrl, payload);
-        if (!res.success) {
-            logger.warn('Failed to dispatch Discord alert', { url: webhookUrl, error: res.error || res.body });
-        }
-        return res;
+        return this.postJson(webhookUrl, payload, deliveryId);
     }
 
     /**
      * Dispatch generic JSON webhook payload
      */
-    async sendWebhook(webhookUrl, { rule, incident, status = 'triggered' }) {
+    async sendWebhook(webhookUrl, { rule, incident, status = 'triggered', deliveryId }) {
         if (!webhookUrl) return;
 
         const payload = {
@@ -169,34 +131,40 @@ export class NotificationDispatcher {
             } : null
         };
 
-        const res = await this.postJson(webhookUrl, payload);
-        if (!res.success) {
-            logger.warn('Failed to dispatch custom webhook alert', { url: webhookUrl, error: res.error || res.body });
-        }
-        return res;
+        return this.postJson(webhookUrl, payload, deliveryId);
     }
 
-    /**
-     * Route notification to all configured channels for an alert rule
-     */
-    async dispatchAlert({ rule, incident, status = 'triggered' }) {
-        const promises = [];
+    async drain(repository) {
+        const jobs = await repository.claimNotifications();
+        await Promise.all(jobs.map(async job => {
+            const { rule, incident, transition: status, channel } = job;
+            const method = { slack: 'sendSlack', discord: 'sendDiscord', webhook: 'sendWebhook' }[channel];
+            const target = channel === 'webhook' ? rule.webhook_url : rule[channel + '_webhook_url'];
+            const deliveryId = ['pulsewatch', rule.client_id, job.id].join('-');
+            const result = target && rule.enabled
+                ? await this[method](target, { rule, incident, status, deliveryId })
+                : { success: false, statusCode: 410 };
+            const code = result.statusCode;
+            const permanent = code >= 300 && code < 500 && ![408, 425, 429].includes(code);
+            await repository.finishNotification(job, result.success, code ?? null, permanent);
+        }));
+    }
 
-        const slackUrl = rule.slack_webhook_url || rule.slackWebhookUrl;
-        if (slackUrl) {
-            promises.push(this.sendSlack(slackUrl, { rule, incident, status }));
-        }
-
-        const discordUrl = rule.discord_webhook_url || rule.discordWebhookUrl;
-        if (discordUrl) {
-            promises.push(this.sendDiscord(discordUrl, { rule, incident, status }));
-        }
-
-        const webhookUrl = rule.webhook_url || rule.webhookUrl;
-        if (webhookUrl) {
-            promises.push(this.sendWebhook(webhookUrl, { rule, incident, status }));
-        }
-
-        return Promise.allSettled(promises);
+    start(repository, logger) {
+        let running = false;
+        const poll = async () => {
+            if (running) return;
+            running = true;
+            try {
+                await this.drain(repository);
+            } catch (error) {
+                logger.error('Notification polling failed', { code: error.code });
+            } finally {
+                running = false;
+            }
+        };
+        const timer = setInterval(poll, 1000);
+        void poll();
+        return () => clearInterval(timer);
     }
 }

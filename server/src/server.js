@@ -3,6 +3,7 @@ import cors from 'cors';
 import helmet from 'helmet';
 import config from './shared/config/index.js';
 import logger from './shared/config/logger.js';
+import requestLogger from './shared/middlewares/requestLogger.js';
 import mongodb from './shared/config/mongodb.js';
 import postgres from './shared/config/postgres.js';
 import rabbitmq from './shared/config/rabbitmq.js';
@@ -21,7 +22,8 @@ import alertsContainer from './services/alerts/Dependencies/dependencies.js';
 import syntheticRouter from './services/synthetics/routes/syntheticRoutes.js';
 import journeyRouter from './services/synthetics/routes/journeyRoutes.js';
 import syntheticsContainer from './services/synthetics/Dependencies/dependencies.js';
-import { startConsumerWithRetry } from './services/processor/consumer.js';
+import processorContainer from './services/processor/Dependencies/dependencies.js';
+import { startConsumerWithRetry, checkReadiness } from './services/processor/consumer.js';
 import passport from 'passport';
 
 /**
@@ -51,13 +53,7 @@ app.use(passport.initialize()); // Passport init (no sessions — stateless JWT)
  * Kaam: Har aane wali HTTP request ka Method, Path, IP address aur User-Agent log karta hai.
  * Reusable: Standard audit logging middleware ke roop me reusable hai.
  */
-app.use((req, res, next) => {
-    logger.info(`${req.method} ${req.path}`, {
-        ip: req.ip,
-        userAgent: req.headers['user-agent']
-    });
-    next();
-});
+app.use(requestLogger);
 
 /**
  * 🏥 Health Check Endpoint
@@ -65,6 +61,11 @@ app.use((req, res, next) => {
  * Kaam: Server, Uptime aur System health status return karta hai.
  * Usage: Load balancers (e.g. Render, AWS, Docker) dwara application uptime monitoring ke liye use hota hai.
  */
+app.get('/ready', async (_req, res) => {
+    const report = await checkReadiness();
+    res.set('Cache-Control', 'no-store').status(report.ready ? 200 : 503).json(report);
+});
+
 app.get('/health', (req, res) => {
     res.status(200).json(
         ResponseFormatter.success(
@@ -148,6 +149,7 @@ async function initializeConnection() {
         await postgres.testConnection();
 
         // 2b. Ensure durable alert and incident tables exist before serving requests.
+        await processorContainer.repositories.metricsRepository.ensureSchema();
         await alertsContainer.repositories.alertRepository.ensureSchema();
         await syntheticsContainer.repositories.syntheticRepository.ensureSchema();
         await syntheticsContainer.repositories.journeyRepository.ensureSchema();

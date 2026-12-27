@@ -1,3 +1,4 @@
+import { safeLog } from './safeLog.js';
 import winston from "winston";
 import config from "./index.js"
 
@@ -8,9 +9,8 @@ import config from "./index.js"
 const logger = winston.createLogger({
     level: config.node_env === "production" ? 'info' : 'debug',
     format: winston.format.combine(
+        winston.format(safeLog)(),
         winston.format.timestamp({ format: 'YYYY-MM-DD HH:mm:ss' }),
-        winston.format.errors({ stack: true }),
-        winston.format.splat(),
         winston.format.json()
     ),
 

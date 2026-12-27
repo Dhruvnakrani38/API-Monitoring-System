@@ -12,6 +12,8 @@ const apiHitSchema = new mongoose.Schema(
             unique: true,
             index: true,
         },
+        // Only new, unprojected records have this field. Legacy hits stay untouched.
+        metricsPendingSince: Date,
         timestamp: {
             type: Date,
             required: true,
@@ -66,6 +68,8 @@ const apiHitSchema = new mongoose.Schema(
         collection: 'api_hits',
     }
 );
+
+apiHitSchema.index({ metricsPendingSince: 1 }, { sparse: true });
 
 // Create compound indexes for common queries
 apiHitSchema.index({ clientId: 1, serviceName: 1, endpoint: 1, timestamp: -1 });

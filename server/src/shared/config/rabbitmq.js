@@ -1,3 +1,4 @@
+import { declareQueues } from '../../services/processor/delivery.js';
 import amqp from "amqplib"
 import config from "./index.js"
 import logger from "./logger.js"
@@ -6,70 +7,46 @@ class RabbitMQConnection {
     constructor() {
         this.connection = null;
         this.channel = null;
-        this.isConnecting = false;
+        this.connecting = null;
     }
 
     async connect() {
-        if (this.channel) {
-            return this.channel;
+        if (this.channel) return this.channel;
+        if (!this.connecting) {
+            this.connecting = this.open().finally(() => { this.connecting = null; });
         }
+        return this.connecting;
+    }
 
-        if (this.isConnecting) {
-            await new Promise((resolve) => {
-                const checkInterval = setInterval(() => {
-                    if (!this.isConnecting) {
-                        clearInterval(checkInterval);
-                        resolve()
-                    }
-                }, 100)
-            })
-            return this.channel
-        }
-
+    async open() {
+        const connection = await amqp.connect(config.rabbitmq.url);
+        const reset = () => {
+            if (this.connection === connection) {
+                this.channel = null;
+                this.connection = null;
+            }
+        };
+        connection.on('error', error => {
+            reset();
+            logger.error('RabbitMQ connection error', error);
+        });
+        connection.on('close', reset);
         try {
-            this.isConnecting = true;
-
-            logger.info("Connecting to RabbitMQ", config.rabbitmq.url)
-            this.connection = await amqp.connect(config.rabbitmq.url);
-            this.channel = await this.connection.createChannel();
-
-            // Creating key | Queue name
-            const dlqName = `${config.rabbitmq.queue}.dlq` // api_hits | api_hits.dlq
-
-            // DL Queue
-            await this.channel.assertQueue(dlqName, {
-                durable: true
-            })
-
-            // Normal Queue 
-            await this.channel.assertQueue(config.rabbitmq.queue, {
-                durable: true,
-                arguments: {
-                    "x-dead-letter-exchange": "",
-                    "x-dead-letter-routing-key": dlqName
-                }
-            })
-
-            logger.info("RabbitMQ connected, queue:", config.rabbitmq.queue)
-
-            this.connection.on("close", () => {
-                logger.warn('RabbitMQ connection closed');
-                this.connection = null;
-                this.channel = null;
-            })
-
-            this.connection.on("error", (err) => {
-                logger.error('RabbitMQ connection err', err);
-                this.connection = null;
-                this.channel = null;
-            })
-
-            this.isConnecting = false;
-            return this.channel
+            const channel = await connection.createConfirmChannel();
+            channel.on('error', err => logger.error('Delivery channel error', err));
+            channel.on('close', () => {
+                if (this.channel !== channel) return;
+                reset();
+                connection.close().catch(() => {});
+            });
+            await declareQueues(channel, config.rabbitmq.queue);
+            this.connection = connection;
+            this.channel = channel;
+            logger.info('RabbitMQ connected', { queue: config.rabbitmq.queue });
+            return channel;
         } catch (error) {
-            this.isConnecting = false;
-            logger.error("Failed to connect to RabbitMQ", error)
-            throw error
+            await connection.close().catch(() => {});
+            throw error;
         }
     }
 
@@ -79,17 +56,13 @@ class RabbitMQConnection {
 
 
     getStatus() {
-        if (!this.connect || !this.channel) return "disconnected";
-        if (this.connect.closing) return "closing";
+        if (!this.connection || !this.channel) return "disconnected";
+        if (this.connection.closing) return "closing";
         return "connected"
     }
 
     async close() {
         try {
-            if (this.channel) {
-                await this.channel.close();
-                this.channel = null;
-            }
             if (this.connection) {
                 await this.connection.close();
                 this.connection = null;

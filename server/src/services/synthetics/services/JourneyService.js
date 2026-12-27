@@ -1,3 +1,6 @@
+import { authorizeTarget, monitoredFetch } from '../../../shared/utils/outboundPolicy.js';
+import { runDueJobs } from './runDueJobs.js';
+
 /**
  * JourneyService — Executes multi-step API user journeys.
  *
@@ -83,10 +86,10 @@ export class JourneyService {
 
     validateStep(s, index) {
         if (!s.name) throw new Error(`Step ${index + 1}: name is required`);
-        new URL(s.url); // Throws if invalid URL
         const method = String(s.method || 'GET').toUpperCase();
         const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
         if (!METHODS.has(method)) throw new Error(`Step ${index + 1}: unsupported method "${method}"`);
+        authorizeTarget(s.url, method);
         return true;
     }
 
@@ -96,10 +99,14 @@ export class JourneyService {
         if (steps.length < 1) throw new Error('At least one step is required');
         if (steps.length > 20) throw new Error('Maximum 20 steps per journey');
         steps.forEach((s, i) => this.validateStep(s, i));
+        const intervalSeconds = Number(input.intervalSeconds ?? 300);
+        if (!Number.isInteger(intervalSeconds) || intervalSeconds < 30 || intervalSeconds > 86400) {
+            throw new Error('Journey interval must be between 30 seconds and 24 hours');
+        }
         return {
             name: String(input.name).trim(),
             description: String(input.description || '').trim(),
-            intervalSeconds: Math.max(30, Math.min(86400, Number(input.intervalSeconds || 300))),
+            intervalSeconds,
             failureThreshold: Math.max(1, Math.min(10, Number(input.failureThreshold || 2))),
             steps,
         };
@@ -122,13 +129,13 @@ export class JourneyService {
      *   4. Extract variables for next steps.
      *   5. If any step fails → mark journey as failed and stop.
      */
-    async runJourney(journeyId, clientId = null) {
+    async runJourney(journeyId, clientId = null, claimUntil = null) {
         const journeyWithSteps = await this.repository.findById(journeyId, clientId);
         if (!journeyWithSteps) throw new Error(`Journey ${journeyId} not found`);
-        return this._executeJourney(journeyWithSteps);
+        return this._executeJourney(journeyWithSteps, claimUntil);
     }
 
-    async _executeJourney(journey) {
+    async _executeJourney(journey, claimUntil) {
         const startTime = Date.now();
         const steps = journey.steps || [];
         const stepResults = [];
@@ -151,7 +158,7 @@ export class JourneyService {
             let stepResult = {
                 stepOrder: step.step_order,
                 name: step.name,
-                url,
+                url: step.url.split(/[?#]/)[0],
                 method: step.method,
                 success: false,
                 statusCode: null,
@@ -175,7 +182,7 @@ export class JourneyService {
                     }
                 }
 
-                const response = await fetch(url, options);
+                const response = await monitoredFetch(url, options);
                 const latencyMs = Date.now() - stepStart;
                 const bodyText = await response.text();
 
@@ -206,7 +213,10 @@ export class JourneyService {
 
                 // Custom assertions
                 const customAssertions = Array.isArray(step.assertions) ? step.assertions : [];
-                assertionResults.push(...evaluateAssertions(customAssertions, response.status, latencyMs, bodyText, parsedJson));
+                const custom = evaluateAssertions(customAssertions, response.status, latencyMs, bodyText, parsedJson);
+                for (const { type, passed } of custom) {
+                    assertionResults.push({ type, passed, message: type + (passed ? ' passed' : ' failed') });
+                }
 
                 const stepPassed = assertionResults.every(a => a.passed);
 
@@ -218,7 +228,7 @@ export class JourneyService {
                     const extracted = getByPath(parsedJson, rule.jsonPath);
                     if (extracted !== undefined) {
                         vars[rule.varName] = extracted; // Persist for next steps
-                        extractedVars[rule.varName] = extracted;
+                        extractedVars[rule.varName] = '[redacted]';
                     }
                 }
 
@@ -243,8 +253,8 @@ export class JourneyService {
                 stepResult = {
                     ...stepResult,
                     latencyMs: Date.now() - stepStart,
-                    errorMessage: err.name === 'TimeoutError' ? `Step timed out after ${step.timeout_ms || 10000}ms` : err.message,
-                    assertionResults: [{ type: 'network_error', passed: false, message: err.message }],
+                    errorMessage: err.name === 'TimeoutError' ? `Step timed out after ${step.timeout_ms || 10000}ms` : (err.statusCode === 403 ? 'Destination blocked' : 'Request failed'),
+                    assertionResults: [{ type: 'network_error', passed: false, message: (err.statusCode === 403 ? 'Destination blocked' : 'Request failed') }],
                 };
                 success = false;
                 failedStepName = step.name;
@@ -260,6 +270,7 @@ export class JourneyService {
         const passedSteps = stepResults.filter(s => s.success).length;
 
         await this.repository.recordRun(journey.id, {
+            claimUntil,
             success,
             totalSteps: steps.length,
             passedSteps,
@@ -272,14 +283,7 @@ export class JourneyService {
         return { success, totalSteps: steps.length, passedSteps, failedStepName, errorMessage, durationMs, stepResults };
     }
 
-    async runDue() {
-        try {
-            const dueJourneys = await this.repository.due();
-            for (const journey of dueJourneys) {
-                try {
-                    await this.runJourney(journey.id);
-                } catch {}
-            }
-        } catch {}
+    runDue() {
+        return runDueJobs(this.repository, job => this.runJourney(job.id, job.client_id, job.claim_until));
     }
 }

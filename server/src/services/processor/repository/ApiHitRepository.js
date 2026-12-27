@@ -1,3 +1,4 @@
+import { missingMeasurements } from '../../../shared/utils/measurements.js';
 import { BaseRepository } from "./BaseRepository.js";
 import mongoose from 'mongoose';
 
@@ -16,7 +17,7 @@ export class ApiHitRepository extends BaseRepository {
     // Raw event persist karo; duplicate event ID ko safely skip karo.
     async save(eventData) {
         try {
-            const doc = new this.model(eventData);
+            const doc = new this.model({ ...eventData, metricsPendingSince: new Date() });
             await doc.save();
 
             this.logger.debug("API hit saved to MongoDB", { eventId: eventData.eventId })
@@ -24,12 +25,26 @@ export class ApiHitRepository extends BaseRepository {
             return doc;
         } catch (error) {
             if (error && error.code === 11000) {
-                this.logger.warn('Duplicate event ID, skipping save', { eventId: eventData.eventId });
-                return null;
+                // A previous delivery may have saved the raw hit but missed SQL.
+                return this.model.findOne({ eventId: eventData.eventId, metricsPendingSince: { $exists: true } }).lean();
             }
             this.logger.error('Error saving API hit:', error);
             throw error;
         }
+    }
+
+    pendingMetrics(before, limit) {
+        return this.model.find({ metricsPendingSince: { $lte: before } })
+            .sort({ metricsPendingSince: 1 }).limit(limit).lean();
+    }
+
+    async markMetricsApplied(eventId) {
+        await this.model.updateOne({ eventId }, { $unset: { metricsPendingSince: 1 } });
+    }
+
+    async deferMetrics(eventId) {
+        await this.model.updateOne({ eventId, metricsPendingSince: { $exists: true } },
+            { $set: { metricsPendingSince: new Date() } });
     }
 
     // Filter, pagination aur sort options ke saath raw hits read karo.
@@ -55,6 +70,46 @@ export class ApiHitRepository extends BaseRepository {
             this.logger.error('Error counting API hits:', error);
             throw error;
         }
+    }
+
+    // Alert windows can start and end inside an hourly summary.
+    async getAlertWindowMetric(rule, now = new Date()) {
+        const match = {
+            clientId: new mongoose.Types.ObjectId(rule.client_id),
+            timestamp: {
+                $gte: new Date(now.getTime() - Number(rule.window_minutes) * 60_000),
+                $lte: now,
+            },
+        };
+        if (rule.service_name) match.serviceName = rule.service_name;
+        if (rule.endpoint) match.endpoint = rule.endpoint;
+        const [metric] = await this.model.aggregate([
+            { $match: match },
+            { $group: {
+                _id: null,
+                total_hits: { $sum: 1 },
+                error_hits: { $sum: { $cond: [{ $gte: ['$statusCode', 400] }, 1, 0] } },
+                avg_latency: { $avg: '$latencyMs' },
+            } },
+        ]);
+        return metric ?? { total_hits: 0, error_hits: 0, avg_latency: 0 };
+    }
+
+    async getBoundaryMetrics(clientId, { start, end }) {
+        const match = { timestamp: { $gte: start, $lte: end } };
+        if (clientId) match.clientId = new mongoose.Types.ObjectId(clientId);
+        const rows = await this.model.aggregate([
+            { $match: match },
+            { $group: {
+                _id: { service_name: '$serviceName', endpoint: '$endpoint', method: '$method' },
+                total_hits: { $sum: 1 },
+                error_hits: { $sum: { $cond: [{ $gte: ['$statusCode', 400] }, 1, 0] } },
+                avg_latency: { $avg: '$latencyMs' },
+                min_latency: { $min: '$latencyMs' },
+                max_latency: { $max: '$latencyMs' },
+            } },
+        ]);
+        return rows.map(({ _id, ...metrics }) => ({ ..._id, ...metrics, time_bucket: start }));
     }
 
     async getEndpointDetails({ clientId, serviceName, endpoint, method, startTime, endTime, recentLimit = 20 }) {
@@ -133,21 +188,7 @@ export class ApiHitRepository extends BaseRepository {
             }
 
             const hits = await this.model.find(match, { latencyMs: 1, statusCode: 1 }).lean();
-            if (!hits || hits.length === 0) {
-                return {
-                    totalRequests: 0,
-                    percentiles: { p50: 0, p90: 0, p95: 0, p99: 0 },
-                    sla: {
-                        uptimePercentage: 100,
-                        targetUptime: slaTargetUptime,
-                        isUptimeCompliant: true,
-                        latencyCompliancePercentage: 100,
-                        targetLatencyMs,
-                        isLatencyCompliant: true,
-                        status: 'compliant',
-                    },
-                };
-            }
+            if (!hits.length) return missingMeasurements('no_data', slaTargetUptime, targetLatencyMs);
 
             const latencies = hits.map((h) => Number(h.latencyMs) || 0).sort((a, b) => a - b);
             const total = latencies.length;
@@ -177,7 +218,7 @@ export class ApiHitRepository extends BaseRepository {
                     latencyCompliancePercentage,
                     targetLatencyMs,
                     isLatencyCompliant: latencyCompliancePercentage >= 95.0,
-                    status: uptimePercentage >= slaTargetUptime ? 'compliant' : 'breached',
+                    status: uptimePercentage >= slaTargetUptime && latencyCompliancePercentage >= 95 ? 'compliant' : 'breached',
                 },
             };
         } catch (error) {

@@ -8,7 +8,7 @@ services:
     environment:
       POSTGRES_DB: api_monitoring
       POSTGRES_USER: postgres
-      POSTGRES_PASSWORD: dhruv@123
+      POSTGRES_PASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD}
       POSTGRES_INITDB_ARGS: "--encoding=UTF-8"
     ports:
       - "127.0.0.1:5432:5432"  # Bind to localhost only for security
@@ -32,6 +32,9 @@ services:
 
   mongo:
     image: mongo:6.0
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_ADMIN_USER:?Set MONGO_ADMIN_USER}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_ADMIN_PASSWORD:?Set MONGO_ADMIN_PASSWORD}
     container_name: api-monitoring-mongo
     ports:
       - "127.0.0.1:27018:27017"  # Bind to localhost only
@@ -52,7 +55,7 @@ services:
     container_name: api-monitoring-rabbitmq
     environment:
       RABBITMQ_DEFAULT_USER: api_user
-      RABBITMQ_DEFAULT_PASS: dhruv@123
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:?Set RABBITMQ_PASSWORD}
       RABBITMQ_DEFAULT_VHOST: api_monitoring
     ports:
       - "127.0.0.1:5672:5672"      # AMQP port - localhost only
@@ -78,8 +81,8 @@ services:
     image: dpage/pgadmin4:7
     container_name: api-monitoring-pgadmin
     environment:
-      PGADMIN_DEFAULT_EMAIL: admin@example.com
-      PGADMIN_DEFAULT_PASSWORD: dhruv@123
+      PGADMIN_DEFAULT_EMAIL: ${PGADMIN_EMAIL:?Set PGADMIN_EMAIL}
+      PGADMIN_DEFAULT_PASSWORD: ${PGADMIN_PASSWORD:?Set PGADMIN_PASSWORD}
     ports:
       - "127.0.0.1:8081:80"  # Bind to localhost only
     volumes:
@@ -104,21 +107,24 @@ services:
     container_name: api-monitoring-app
     environment:
       NODE_ENV: production
+      PW_CHECK_ORIGINS: ${PW_CHECK_ORIGINS:-}
+      PW_WRITE_ORIGINS: ${PW_WRITE_ORIGINS:-}
+      PW_WEBHOOK_ORIGINS: ${PW_WEBHOOK_ORIGINS:-}
       PORT: 5000
       # MongoDB (local container)
-      MONGO_URI: mongodb://mongo:27017/api_monitoring
+      MONGO_URI: ${MONGO_URI:?Set the authenticated MongoDB URI}
       MONGO_DB_NAME: api_monitoring
       # PostgreSQL (Docker container)
       PG_HOST: postgres
       PG_PORT: 5432
       PG_DATABASE: api_monitoring
       PG_USER: postgres
-      PG_PASSWORD: dhruv@123
+      PG_PASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD}
       # RabbitMQ (Docker container)
-      RABBITMQ_URL: amqp://api_user:dhruv@123@rabbitmq:5672/api_monitoring
+      RABBITMQ_URL: ${RABBITMQ_URL:?Set the AMQP URI with encoded credentials}
       RABBITMQ_QUEUE: api_hits
       # Security
-      JWT_SECRET: d65f785253c7e523944114b3499e690ffb049fe18f7dbfbf68891f273d02f19e36f799d4266df480e52c3cec6590f85560c199f79bbd78a38bb313a0446e70a4
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
       JWT_EXPIRES_IN: 24h
       # Rate Limiting (conservative for limited resources)
       RATE_LIMIT_WINDOW_MS: 60000
@@ -136,7 +142,7 @@ services:
         condition: service_healthy
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:5000/health"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 30s
       timeout: 10s
       retries: 3
@@ -154,20 +160,23 @@ services:
     container_name: api-monitoring-consumer
     environment:
       NODE_ENV: production
+      PW_CHECK_ORIGINS: ${PW_CHECK_ORIGINS:-}
+      PW_WRITE_ORIGINS: ${PW_WRITE_ORIGINS:-}
+      PW_WEBHOOK_ORIGINS: ${PW_WEBHOOK_ORIGINS:-}
       # MongoDB (local container)
-      MONGO_URI: mongodb://mongo:27017/api_monitoring
+      MONGO_URI: ${MONGO_URI:?Set the authenticated MongoDB URI}
       MONGO_DB_NAME: api_monitoring
       # PostgreSQL (Docker container)
       PG_HOST: postgres
       PG_PORT: 5432
       PG_DATABASE: api_monitoring
       PG_USER: postgres
-      PG_PASSWORD: dhruv@123
+      PG_PASSWORD: ${PG_PASSWORD:?Set PG_PASSWORD}
       # RabbitMQ (Docker container)
-      RABBITMQ_URL: amqp://api_user:dhruv@123@rabbitmq:5672/api_monitoring
+      RABBITMQ_URL: ${RABBITMQ_URL:?Set the AMQP URI with encoded credentials}
       RABBITMQ_QUEUE: api_hits
       # Security
-      JWT_SECRET: d65f785253c7e523944114b3499e690ffb049fe18f7dbfbf68891f273d02f19e36f799d4266df480e52c3cec6590f85560c199f79bbd78a38bb313a0446e70a4
+      JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET}
     volumes:
       - ./logs:/app/logs
     networks:
@@ -178,6 +187,11 @@ services:
       rabbitmq:
         condition: service_healthy
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5001/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
     deploy:
       resources:
         limits:

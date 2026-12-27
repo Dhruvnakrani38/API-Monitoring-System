@@ -1,3 +1,5 @@
+import { claimDue } from './schedule.js';
+
 /**
  * JourneyRepository — PostgreSQL repository for multi-step synthetic user journeys.
  *
@@ -33,6 +35,7 @@ export class JourneyRepository {
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            ALTER TABLE synthetic_journeys ADD COLUMN IF NOT EXISTS scheduled_until TIMESTAMPTZ;
             CREATE INDEX IF NOT EXISTS idx_journeys_client ON synthetic_journeys(client_id, enabled);
 
             CREATE TABLE IF NOT EXISTS synthetic_journey_steps (
@@ -77,7 +80,8 @@ export class JourneyRepository {
             text: `
                 SELECT j.*,
                     COUNT(s.id) AS step_count,
-                    (SELECT ran_at FROM synthetic_journey_runs r WHERE r.journey_id = j.id ORDER BY ran_at DESC LIMIT 1) AS last_run_at
+                    (SELECT CASE WHEN success THEN 'pass' ELSE 'fail' END FROM synthetic_journey_runs r
+                     WHERE r.journey_id = j.id ORDER BY ran_at DESC LIMIT 1) AS last_run_status
                 FROM synthetic_journeys j
                 LEFT JOIN synthetic_journey_steps s ON s.journey_id = j.id
                 ${where}
@@ -102,46 +106,51 @@ export class JourneyRepository {
         return { ...journey, steps };
     }
 
-    async due() {
-        return (await this.postgres.query(`
-            SELECT * FROM synthetic_journeys
-            WHERE enabled = TRUE
-              AND (last_run_at IS NULL OR last_run_at + (interval_seconds * INTERVAL '1 second') <= CURRENT_TIMESTAMP)
-            ORDER BY last_run_at NULLS FIRST
-            LIMIT 20
-        `)).rows;
+    due(limit) {
+        return claimDue(this.postgres, 'journey', limit);
     }
 
     async create({ clientId, name, description, intervalSeconds, failureThreshold, steps, createdBy }) {
-        const result = await this.postgres.query({
-            text: `INSERT INTO synthetic_journeys (client_id, name, description, interval_seconds, failure_threshold, created_by)
-                   VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
-            values: [clientId, name, description || '', intervalSeconds || 300, failureThreshold || 2, createdBy],
-        });
-        const journey = result.rows[0];
+        // Publish the definition and every ordered step atomically to the scheduler.
+        const client = await this.postgres.getPool().connect();
+        let journey;
+        try {
+            await client.query('BEGIN');
+            const result = await client.query({
+                text: `INSERT INTO synthetic_journeys (client_id, name, description, interval_seconds, failure_threshold, created_by)
+                       VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+                values: [clientId, name, description || '', intervalSeconds || 300, failureThreshold || 2, createdBy],
+            });
+            journey = result.rows[0];
 
-        if (steps && steps.length > 0) {
-            for (let i = 0; i < steps.length; i++) {
-                const s = steps[i];
-                await this.postgres.query({
-                    text: `INSERT INTO synthetic_journey_steps
-                        (journey_id, step_order, name, url, method, headers, body, expected_status, max_latency_ms, assertions, extract_variables, timeout_ms)
-                        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
-                    values: [
-                        journey.id, i + 1, s.name, s.url,
-                        String(s.method || 'GET').toUpperCase(),
-                        JSON.stringify(s.headers || {}),
-                        s.body || '',
-                        s.expectedStatus || 200,
-                        s.maxLatencyMs || null,
-                        JSON.stringify(s.assertions || []),
-                        JSON.stringify(s.extractVariables || []),
-                        s.timeoutMs || 10000,
-                    ],
-                });
+            if (steps && steps.length > 0) {
+                for (let i = 0; i < steps.length; i++) {
+                    const s = steps[i];
+                    await client.query({
+                        text: `INSERT INTO synthetic_journey_steps
+                            (journey_id, step_order, name, url, method, headers, body, expected_status, max_latency_ms, assertions, extract_variables, timeout_ms)
+                            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+                        values: [
+                            journey.id, i + 1, s.name, s.url,
+                            String(s.method || 'GET').toUpperCase(),
+                            JSON.stringify(s.headers || {}),
+                            s.body || '',
+                            s.expectedStatus || 200,
+                            s.maxLatencyMs || null,
+                            JSON.stringify(s.assertions || []),
+                            JSON.stringify(s.extractVariables || s.extractVars || []),
+                            s.timeoutMs || 10000,
+                        ],
+                    });
+                }
             }
+            await client.query('COMMIT');
+        } catch (error) {
+            await client.query('ROLLBACK');
+            throw error;
+        } finally {
+            client.release();
         }
-
         return this.findById(journey.id);
     }
 
@@ -152,7 +161,7 @@ export class JourneyRepository {
         return Boolean((await this.postgres.query({ text: query + ' RETURNING id', values })).rows[0]);
     }
 
-    async recordRun(journeyId, { success, totalSteps, passedSteps, failedStepName, errorMessage, durationMs, stepResults }) {
+    async recordRun(journeyId, { success, totalSteps, passedSteps, failedStepName, errorMessage, durationMs, stepResults, claimUntil }) {
         await this.postgres.query({
             text: `INSERT INTO synthetic_journey_runs (journey_id, success, total_steps, passed_steps, failed_step_name, error_message, duration_ms, step_results)
                    VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
@@ -167,8 +176,10 @@ export class JourneyRepository {
         const newStatus = cf >= Number(journey.failure_threshold) ? 'failing' : cf > 0 ? 'degraded' : 'healthy';
 
         await this.postgres.query({
-            text: `UPDATE synthetic_journeys SET consecutive_failures = $2, status = $3, last_run_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
-            values: [journeyId, cf, newStatus],
+            text: `UPDATE synthetic_journeys SET consecutive_failures = $2, status = $3, last_run_at = CURRENT_TIMESTAMP,
+                   scheduled_until = CASE WHEN scheduled_until = $4::timestamptz THEN NULL ELSE scheduled_until END,
+                   updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+            values: [journeyId, cf, newStatus, claimUntil],
         });
     }
 

@@ -1,3 +1,6 @@
+import { authorizeTarget, monitoredFetch } from '../../../shared/utils/outboundPolicy.js';
+import { runDueJobs } from './runDueJobs.js';
+
 const METHODS = new Set(['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE']);
 
 function getValueByPath(obj, path) {
@@ -21,6 +24,7 @@ export class SyntheticService {
         if (!['http:', 'https:'].includes(url.protocol)) throw new Error('Check URL must use HTTP or HTTPS');
         const method = String(input.method || 'GET').toUpperCase();
         if (!METHODS.has(method)) throw new Error('Unsupported check method');
+        authorizeTarget(url, method);
         const timeoutMs = Number(input.timeoutMs || 10000);
         const intervalSeconds = Number(input.intervalSeconds || 60);
         const expectedStatus = Number(input.expectedStatus || 200);
@@ -190,12 +194,17 @@ export class SyntheticService {
                 options.body = typeof check.body === 'object' ? JSON.stringify(check.body) : String(check.body);
             }
 
-            const response = await fetch(check.url, options);
+            const response = await monitoredFetch(check.url, options);
             const latencyMs = Date.now() - startedAt;
             const bodyText = await response.text();
 
             const evaluation = this.evaluateAssertions(check, response.status, latencyMs, response.headers, bodyText);
 
+            for (const item of evaluation.assertionResults) {
+                if (['json_path', 'header_contains', 'body_contains', 'body_not_contains'].includes(item.type)) {
+                    item.message = item.type + (item.passed ? ' passed' : ' failed');
+                }
+            }
             result = {
                 success: evaluation.allPassed,
                 statusCode: response.status,
@@ -207,7 +216,7 @@ export class SyntheticService {
             };
         } catch (error) {
             const latencyMs = Date.now() - startedAt;
-            const errMsg = error.name === 'TimeoutError' ? 'Request timed out' : error.message;
+            const errMsg = error.name === 'TimeoutError' ? 'Request timed out' : (error.statusCode === 403 ? 'Destination blocked' : 'Request failed');
             result = {
                 success: false,
                 statusCode: null,
@@ -234,22 +243,14 @@ export class SyntheticService {
                 results.push({ id: check.id, name: check.name, success: false, errorMessage: err.message });
             }
         }
-        const allPassed = results.every(r => r.success);
-        return { allPassed, totalChecks: results.length, passedChecks: results.filter(r => r.success).length, results };
+        const totalChecks = results.length;
+        const passedChecks = results.filter(r => r.success === true).length;
+        const allPassed = totalChecks > 0 && passedChecks === totalChecks;
+        const status = totalChecks === 0 ? 'skipped' : allPassed ? 'passed' : 'failed';
+        return { status, allPassed, totalChecks, passedChecks, results };
     }
 
-    async runDue() {
-        try {
-            const checks = await this.repository.due();
-            for (const check of checks) {
-                try {
-                    await this.run(check);
-                } catch (err) {
-                    // Suppress individual check execution errors
-                }
-            }
-        } catch (err) {
-            // Suppress repository due query errors
-        }
+    runDue() {
+        return runDueJobs(this.repository, job => this.run(job));
     }
 }

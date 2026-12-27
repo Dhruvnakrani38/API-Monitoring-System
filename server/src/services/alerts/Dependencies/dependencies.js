@@ -14,8 +14,7 @@ const alertRepository = new AlertRepository({ postgres, logger });
 const alertService = new AlertService({ repository: alertRepository, notificationDispatcher });
 const alertEvaluator = new AlertEvaluator({
     alertRepository,
-    metricsRepository: processorContainer.repositories.metricsRepository,
-    notificationDispatcher,
+    apiHitRepository: processorContainer.repositories.apiHitRepository,
     logger,
 });
 const alertController = new AlertController({
@@ -26,6 +25,6 @@ const alertController = new AlertController({
 
 export default {
     repositories: { alertRepository },
-    services: { alertService, alertEvaluator },
+    services: { alertService, alertEvaluator, notificationDispatcher },
     controllers: { alertController },
 };

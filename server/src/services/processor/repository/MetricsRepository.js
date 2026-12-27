@@ -7,14 +7,15 @@ export class MetricsRepository extends BaseRepository {
     constructor({ logger: l, postgres: pg } = {}) {
         super({ logger: l });
         this.postgres = pg;
-        this.ensureSchema().catch(err => {
-            this.logger?.error('Error auto-creating endpoint_metrics schema:', err);
-        });
     }
 
     async ensureSchema() {
         if (!this.postgres) return;
         const ddl = `
+            CREATE TABLE IF NOT EXISTS processed_metric_events (
+                event_id TEXT PRIMARY KEY,
+                processed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
             CREATE TABLE IF NOT EXISTS endpoint_metrics (
                 id SERIAL PRIMARY KEY,
                 client_id VARCHAR(24) NOT NULL,
@@ -55,14 +56,19 @@ export class MetricsRepository extends BaseRepository {
                 timeBucket,
             } = metricsData;
 
-            // total_hits = 1 client_id =100
-
+            // The ID claim and increment commit or roll back as one statement.
+            if (!metricsData.eventId) throw new Error('Metrics require an event ID');
             const query = `
+            WITH claimed AS (
+                INSERT INTO processed_metric_events (event_id) VALUES ($11)
+                ON CONFLICT (event_id) DO NOTHING
+                RETURNING event_id
+            )
             INSERT INTO endpoint_metrics (
             client_id, service_name, endpoint, method, total_hits, error_hits,
             avg_latency, min_latency, max_latency, time_bucket
             )
-            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+            SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10 FROM claimed WHERE TRUE
             ON CONFLICT (client_id, service_name, endpoint, method, time_bucket)
             DO UPDATE SET
                total_hits = endpoint_metrics.total_hits + EXCLUDED.total_hits,
@@ -87,6 +93,7 @@ export class MetricsRepository extends BaseRepository {
                 minLatency,
                 maxLatency,
                 timeBucket,
+                metricsData.eventId,
             ])
         } catch (error) {
             this.logger.error('Error upserting endpoint metrics:', error);
@@ -94,190 +101,83 @@ export class MetricsRepository extends BaseRepository {
         }
     };
 
+    // The SQL summary covers complete hours. Boundary rows are already scoped
+    // by client in MongoDB and use the same columns, so all aggregates stay weighted.
+    _source({ clientId, serviceName, endpoint, startTime, endTime, edges }) {
+        const params = [];
+        const where = [];
+        const filter = (condition, value) => {
+            if (value != null) where.push(condition + ' $' + params.push(value));
+        };
+        filter('client_id =', clientId);
+        filter('service_name =', serviceName);
+        filter('endpoint =', endpoint);
+        filter('time_bucket >=', startTime);
+        filter('time_bucket <=', endTime);
+        const predicate = where.length ? ' WHERE ' + where.join(' AND ') : '';
+        if (!edges?.length) return { from: 'endpoint_metrics' + predicate, params };
+
+        const rows = edges.filter(row => (serviceName == null || row.service_name === serviceName)
+            && (endpoint == null || row.endpoint === endpoint));
+        // endpoint_metrics uses local TIMESTAMP without time zone. Encode edge
+        // timestamps in the same wall clock, even if PostgreSQL runs in UTC.
+        const index = params.push(JSON.stringify(rows.map(row => {
+            const date = row.time_bucket;
+            const local = new Date(date.getTime() - date.getTimezoneOffset() * 60_000);
+            return { ...row, time_bucket: local.toISOString().slice(0, -1) };
+        })));
+        const from = `(
+            SELECT service_name, endpoint, method, total_hits, error_hits, avg_latency,
+                   min_latency, max_latency, time_bucket FROM endpoint_metrics${predicate}
+            UNION ALL
+            SELECT * FROM jsonb_to_recordset($${index}::jsonb) AS edge(
+                service_name text, endpoint text, method text, total_hits bigint, error_hits bigint,
+                avg_latency numeric, min_latency numeric, max_latency numeric, time_bucket timestamp)
+        ) AS metrics`;
+        return { from, params };
+    }
+
     async getMetrics(filter = {}) {
-        try {
-            const { clientId, serviceName, endpoint, startTime, endTime, limit = 100, offset = 0 } = filter
-            const safeLimit = Math.min(Math.max(1, limit), MAX_LIMIT);
-            const safeOffset = Math.max(0, offset);
-
-            let query = `
-            SELECT
-                service_name,
-                endpoint,
-                method,
-                SUM(total_hits) as total_hits,
-                SUM(error_hits) as error_hits,
-                SUM(avg_latency * total_hits) / NULLIF(SUM(total_hits), 0) as avg_latency,
-                MIN(min_latency) as min_latency,
-                MAX(max_latency) as max_latency,
-                time_bucket
-            FROM endpoint_metrics
-            `
-
-            const params = [];
-            let paramIndex = 1;
-
-
-            let whereConditions = [];
-
-            if (clientId != null) {
-                whereConditions.push(`client_id = $${paramIndex}`);
-                params.push(clientId);
-                paramIndex++;
-            }
-
-            if (serviceName) {
-                whereConditions.push(`service_name = $${paramIndex}`);
-                params.push(serviceName);
-                paramIndex++;
-            }
-
-            if (endpoint) {
-                whereConditions.push(`endpoint = $${paramIndex}`);
-                params.push(endpoint);
-                paramIndex++;
-            }
-
-            if (startTime) {
-                whereConditions.push(`time_bucket >= $${paramIndex}`);
-                params.push(startTime);
-                paramIndex++;
-            }
-
-            if (endTime) {
-                whereConditions.push(`time_bucket <= $${paramIndex}`);
-                params.push(endTime);
-                paramIndex++;
-            }
-
-            if (whereConditions.length > 0) {
-                query += ` WHERE ${whereConditions.join(' AND ')}`;
-            }
-
-            query += `
-                GROUP BY service_name, endpoint, method, time_bucket
-                ORDER BY time_bucket DESC
-                LIMIT $${paramIndex}
-                OFFSET $${paramIndex + 1}
-            `;
-
-            params.push(safeLimit, safeOffset);
-
-            const result = await this._query(query, params);
-            return result.rows;
-
-
-        } catch (error) {
-            this.logger.error('Error getting endpoint metrics:', error);
-            throw error;
-        }
-    }
-
-    async getTopEndpoints(clientId, limit = null, startTime = null) {
-        try {
-            const safeLimit = limit == null ? null : Math.min(Math.max(1, limit), MAX_LIMIT);
-
-            let query = `
-        SELECT
-          service_name,
-          endpoint,
-          method,
-          SUM(total_hits) as total_hits,
-          SUM(avg_latency * total_hits) / NULLIF(SUM(total_hits), 0) as avg_latency,
-          SUM(error_hits) as error_hits
-        FROM endpoint_metrics
-      `;
-
-            const params = [];
-            let paramIndex = 1;
-
-            // Add client filter only if clientId is provided
-            if (clientId != null) {
-                query += ` WHERE client_id = $${paramIndex}`;
-                params.push(clientId);
-                paramIndex++;
-            }
-
-            if (startTime) {
-                query += clientId != null ? ` AND` : ` WHERE`;
-                query += ` time_bucket >= $${paramIndex}`;
-                params.push(startTime);
-                paramIndex++;
-            }
-
-                        query += `
-                GROUP BY service_name, endpoint, method
-                ORDER BY total_hits DESC
-            `;
-
-                        if (safeLimit != null) {
-                                query += `LIMIT $${paramIndex}`;
-                                params.push(safeLimit);
-                        }
-
-            const result = await this._query(query, params);
-            return result.rows;
-        } catch (error) {
-            this.logger.error('Error getting top endpoints:', error);
-            throw error;
-        }
-    }
-
-    async getOverallStats(clientId, startTime = null, endTime = null) {
-        try {
-            let query = `
-        SELECT
-          SUM(total_hits) as total_hits,
-          SUM(error_hits) as error_hits,
-          SUM(avg_latency * total_hits) / NULLIF(SUM(total_hits), 0) as avg_latency,
-          COUNT(DISTINCT service_name) as unique_services,
-          COUNT(DISTINCT endpoint) as unique_endpoints
-        FROM endpoint_metrics
-      `;
-
-            const params = [];
-            let paramIndex = 1;
-
-            // Add client filter only if clientId is provided
-            if (clientId != null) {
-                query += ` WHERE client_id = $${paramIndex}`;
-                params.push(clientId);
-                paramIndex++;
-            }
-
-            if (startTime) {
-                query += clientId != null ? ` AND` : ` WHERE`;
-                query += ` time_bucket >= $${paramIndex}`;
-                params.push(startTime);
-                paramIndex++;
-            }
-
-            if (endTime) {
-                query += (clientId != null || startTime) ? ` AND` : ` WHERE`;
-                query += ` time_bucket <= $${paramIndex}`;
-                params.push(endTime);
-                paramIndex++;
-            }
-
-            const result = await this._query(query, params);
-            return result.rows[0] || {};
-        } catch (error) {
-            this.logger.error('Error getting overall stats:', error);
-            throw error;
-        }
-    }
-
-    async getAlertWindowMetric(rule) {
-        const values = [rule.client_id, new Date(Date.now() - Number(rule.window_minutes) * 60_000)];
-        const conditions = ['client_id = $1', 'time_bucket >= $2'];
-        if (rule.service_name) { values.push(rule.service_name); conditions.push(`service_name = $${values.length}`); }
-        if (rule.endpoint) { values.push(rule.endpoint); conditions.push(`endpoint = $${values.length}`); }
+        const { limit = 100, offset = 0 } = filter;
+        const { from, params } = this._source(filter);
+        const limitIndex = params.push(Math.min(Math.max(1, limit), MAX_LIMIT));
+        const offsetIndex = params.push(Math.max(0, offset));
         const result = await this._query(`
-            SELECT COALESCE(SUM(total_hits), 0) AS total_hits,
-                   COALESCE(SUM(error_hits), 0) AS error_hits,
-                   COALESCE(SUM(avg_latency * total_hits) / NULLIF(SUM(total_hits), 0), 0) AS avg_latency
-            FROM endpoint_metrics WHERE ${conditions.join(' AND ')}`, values);
-        return result.rows[0] || { total_hits: 0, error_hits: 0, avg_latency: 0 };
+            SELECT service_name, endpoint, method, SUM(total_hits) AS total_hits, SUM(error_hits) AS error_hits,
+                   SUM(avg_latency * total_hits) / NULLIF(SUM(total_hits), 0) AS avg_latency,
+                   MIN(min_latency) AS min_latency, MAX(max_latency) AS max_latency, time_bucket
+            FROM ${from}
+            GROUP BY service_name, endpoint, method, time_bucket
+            ORDER BY time_bucket DESC
+            LIMIT $${limitIndex} OFFSET $${offsetIndex}
+        `, params);
+        return result.rows;
+    }
+
+    async getTopEndpoints(clientId, limit = null, startTime = null, endTime = null, edges = []) {
+        const { from, params } = this._source({ clientId, startTime, endTime, edges });
+        const cap = limit == null ? '' : 'LIMIT $' + params.push(Math.min(Math.max(1, limit), MAX_LIMIT));
+        const result = await this._query(`
+            SELECT service_name, endpoint, method, SUM(total_hits) AS total_hits, SUM(error_hits) AS error_hits,
+                   SUM(avg_latency * total_hits) / NULLIF(SUM(total_hits), 0) AS avg_latency
+            FROM ${from}
+            GROUP BY service_name, endpoint, method
+            ORDER BY total_hits DESC
+            ${cap}
+        `, params);
+        return result.rows;
+    }
+
+    async getOverallStats(clientId, startTime = null, endTime = null, edges = []) {
+        const { from, params } = this._source({ clientId, startTime, endTime, edges });
+        const result = await this._query(`
+            SELECT SUM(total_hits) AS total_hits, SUM(error_hits) AS error_hits,
+                   SUM(avg_latency * total_hits) / NULLIF(SUM(total_hits), 0) AS avg_latency,
+                   COUNT(DISTINCT service_name) AS unique_services,
+                   COUNT(DISTINCT endpoint) AS unique_endpoints
+            FROM ${from}
+        `, params);
+        return result.rows[0] || {};
     }
 
     _query(sql, params = [], client = this.postgres) {

@@ -1,3 +1,8 @@
+CREATE TABLE IF NOT EXISTS processed_metric_events (
+    event_id TEXT PRIMARY KEY,
+    processed_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
 CREATE TABLE IF NOT EXISTS endpoint_metrics (
     id SERIAL PRIMARY KEY,
     client_id VARCHAR(24) NOT NULL,

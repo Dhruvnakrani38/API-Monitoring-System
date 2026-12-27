@@ -8,13 +8,7 @@ const errorHandler = (err, req, res, next) => {
     let message = err.message || "Internal server error";
     let errors = err.errors || null;
 
-    logger.error('Error occurred:', {
-        message: err.message,
-        statusCode,
-        stack: err.stack,
-        path: req.path,
-        method: req.method,
-    });
+    logger.error('Request failed', { statusCode, code: err.code, method: req.method });
 
     if (err.name === "ValidationError") {
         statusCode = 400;
@@ -34,6 +28,10 @@ const errorHandler = (err, req, res, next) => {
         message = 'Token expired';
     }
 
+    if (process.env.NODE_ENV === 'production' && statusCode >= 500) {
+        message = 'Internal server error';
+        errors = null;
+    }
     res.status(statusCode).json(ResponseFormatter.error(message, statusCode, errors));
 };
 

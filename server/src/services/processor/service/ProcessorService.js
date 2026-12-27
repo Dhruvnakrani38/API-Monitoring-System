@@ -28,76 +28,38 @@ export class ProcessorService {
     };
 
     async processEvent(eventData) {
-        let rawEventSaved = false;
-
-        try {
-            logger.debug('Processing event data:', {
-                eventId: eventData.eventId,
-                clientId: eventData.clientId,
-                serviceName: eventData.serviceName,
-                endpoint: eventData.endpoint,
-                method: eventData.method,
-            });
-
-            // STEP 1: save data to MongoDB
-            // Yeh succeed hoga ya fir pura operation fail hoga
-            await this.apiHitRepository.save(eventData)
-            rawEventSaved = true;
-
-            logger.debug('Raw event saved to MongoD:', {
-                eventId: eventData.eventId
-            });
-
-            // STEP 2: PG Main data upsert karege;
-            // Agar ye fail ho gaya, to ham pure operation ko fail nhi karege!
-
-            await this._updateMetricsWithFallback(eventData);
-
-            logger.debug('Event processed successfully:', {
-                eventId: eventData.eventId
-            });
-        } catch (error) {
-            if (!rawEventSaved) {
-                logger.error('Critical: Failed to save raw event to MongoDB:', {
-                    error: error.message,
-                    eventId: eventData.eventId,
-                });
-                throw error;
-            }
-
-            logger.error('Non-critical: Raw event saved but metrics update failed:', {
-                error: error.message,
-                eventId: eventData.eventId,
-            });
-        }
+        const hit = await this.apiHitRepository.save(eventData);
+        if (hit) await this.applyMetrics(hit);
     }
 
-    async _updateMetricsWithFallback(eventData) {
-        try {
-            // Calc. time bucket
-            const timeBucket = this.getTimeBucket(eventData.timestamp, "hour") // [12:00-12:59] [1:00 - 1:59]
+    async applyMetrics(hit) {
+        await this.metricsRepository.upsertEndpointMetrics({
+            eventId: hit.eventId,
+            clientId: hit.clientId.toString(),
+            serviceName: hit.serviceName,
+            endpoint: hit.endpoint,
+            method: hit.method,
+            totalHits: 1,
+            errorHits: hit.statusCode >= 400 ? 1 : 0,
+            avgLatency: hit.latencyMs,
+            minLatency: hit.latencyMs,
+            maxLatency: hit.latencyMs,
+            timeBucket: this.getTimeBucket(hit.timestamp),
+        });
+        await this.apiHitRepository.markMetricsApplied(hit.eventId);
+    }
 
-            // data prep. karege
-            const metricsData = {
-                clientId: eventData.clientId.toString(),
-                serviceName: eventData.serviceName,
-                endpoint: eventData.endpoint,
-                method: eventData.method,
-                totalHits: 1,
-                errorHits: eventData.statusCode >= 400 ? 1 : 0,
-                avgLatency: eventData.latencyMs,
-                minLatency: eventData.latencyMs,
-                maxLatency: eventData.latencyMs,
-                timeBucket,
-            };
-
-            await this.metricsRepository.upsertEndpointMetrics(metricsData);
-
-            logger.debug('Metrics updated successfully', {
-                eventId: eventData.eventId,
-            });
-        } catch (error) {
-            throw error;
+    // Recover abandoned writes even if a delivery exhausted its broker retries.
+    async reconcilePending(before = new Date(Date.now() - 60_000), limit = 100) {
+        const pending = await this.apiHitRepository.pendingMetrics(before, limit);
+        for (const hit of pending) {
+            try {
+                await this.applyMetrics(hit);
+            } catch (error) {
+                // Move a failed record behind the rest of the backlog.
+                await this.apiHitRepository.deferMetrics(hit.eventId);
+                logger.error('Pending metrics update failed', { eventId: hit.eventId, error: error.message });
+            }
         }
     }
 

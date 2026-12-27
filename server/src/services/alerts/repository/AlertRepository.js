@@ -1,3 +1,9 @@
+import { readFileSync } from 'node:fs';
+
+const incidentMigration = readFileSync(new URL('../../../../scripts/migrations/001-active-incidents.sql', import.meta.url), 'utf8');
+
+const outboxMigration = readFileSync(new URL('../../../../scripts/migrations/002-alert-outbox.sql', import.meta.url), 'utf8');
+
 export class AlertRepository {
     constructor({ postgres, logger }) {
         this.postgres = postgres;
@@ -6,6 +12,7 @@ export class AlertRepository {
 
     async ensureSchema() {
         await this.postgres.query(`
+            SELECT pg_advisory_xact_lock(71622491);
             CREATE TABLE IF NOT EXISTS alert_rules (
                 id BIGSERIAL PRIMARY KEY,
                 client_id VARCHAR(24) NOT NULL,
@@ -41,6 +48,8 @@ export class AlertRepository {
                 last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_alert_incidents_client_status ON alert_incidents(client_id, status, last_seen_at DESC);
+            ${incidentMigration}
+            ${outboxMigration}
         `);
     }
 
@@ -70,7 +79,9 @@ export class AlertRepository {
     async openIncident(rule, value, message) {
         const result = await this.postgres.query({
             text: `INSERT INTO alert_incidents (rule_id, client_id, value, message)
-                  VALUES ($1, $2, $3, $4) RETURNING *`,
+                  VALUES ($1, $2, $3, $4)
+                  ON CONFLICT (rule_id) WHERE status <> 'resolved' DO NOTHING
+                  RETURNING *`,
             values: [rule.id, rule.client_id, value, message],
         });
         return result.rows[0];
@@ -79,7 +90,7 @@ export class AlertRepository {
     async touchIncident(id, value, message) {
         const result = await this.postgres.query({
             text: `UPDATE alert_incidents SET value = $2, message = $3, last_seen_at = CURRENT_TIMESTAMP
-                  WHERE id = $1 RETURNING *`,
+                  WHERE id = $1 AND status <> 'resolved' RETURNING *`,
             values: [id, value, message],
         });
         return result.rows[0];
@@ -88,10 +99,40 @@ export class AlertRepository {
     async resolveIncident(id) {
         const result = await this.postgres.query({
             text: `UPDATE alert_incidents SET status = 'resolved', resolved_at = CURRENT_TIMESTAMP, last_seen_at = CURRENT_TIMESTAMP
-                  WHERE id = $1 RETURNING *`,
+                  WHERE id = $1 AND status <> 'resolved' RETURNING *`,
             values: [id],
         });
         return result.rows[0];
+    }
+
+    async claimNotifications() {
+        // Keep trigger and recovery ordered independently for each destination.
+        const result = await this.postgres.query(`
+            WITH due AS (
+                SELECT o.id FROM alert_outbox o
+                WHERE o.delivered_at IS NULL AND o.failed_at IS NULL AND o.due_at <= now()
+                  AND (o.lease_until IS NULL OR o.lease_until <= now())
+                  AND NOT EXISTS (
+                    SELECT 1 FROM alert_outbox prior WHERE prior.rule_id=o.rule_id AND prior.channel=o.channel
+                    AND prior.id < o.id AND prior.delivered_at IS NULL AND prior.failed_at IS NULL
+                  )
+                ORDER BY o.due_at, o.id LIMIT 10 FOR UPDATE SKIP LOCKED
+            )
+            UPDATE alert_outbox o SET lease_until=now()+interval '30 seconds', attempts=attempts+1
+            FROM due, alert_rules r WHERE due.id=o.id AND o.rule_id=r.id
+            RETURNING o.*, row_to_json(r) AS rule`);
+        return result.rows;
+    }
+
+    async finishNotification(job, success, status, permanent) {
+        await this.postgres.query({
+            text: `UPDATE alert_outbox SET last_status=$3, lease_until=NULL,
+                delivered_at=CASE WHEN $4 THEN now() END,
+                failed_at=CASE WHEN NOT $4 AND ($5 OR attempts>=6) THEN now() END,
+                due_at=now() + interval '5 seconds' * power(2, LEAST(attempts-1,5))
+                WHERE id=$1 AND attempts=$2 AND lease_until IS NOT NULL`,
+            values: [job.id, job.attempts, status, success, permanent],
+        });
     }
 
     async createRule(rule) {

@@ -1,3 +1,7 @@
+import { createServer } from 'node:http';
+import { readiness } from './readiness.js';
+import { startScheduler } from '../synthetics/scheduler.js';
+import { transferDelivery } from './delivery.js';
 import { z } from 'zod';
 import rabbitmq from '../../shared/config/rabbitmq.js';
 import mongodb from '../../shared/config/mongodb.js';
@@ -38,13 +42,14 @@ class EventConsumer {
         this._retryStrategy = retryStrategy;
         this._circuitBreaker = circuitBreaker;
         this._alertEvaluator = alertEvaluator;
+        this._recoveryTimer = null;
         this._alertTimer = null;
-        this._syntheticTimer = null;
+        this._stopScheduler = null;
 
         this.isRunning = false;
+        this.health = { subscribed: false, heartbeat: null, lastEvaluation: null, lastDeliveryLagMs: null };
         this.channel = null;
         this._stats = { processed: 0, failed: 0, retried: 0, dlqRouted: 0, lastProcessedAt: null };
-        this._processedIds = new Set();
         this._poisonMessages = new Map(); // Message failure counter for Dead-Letter Queue routing
     }
 
@@ -55,6 +60,7 @@ class EventConsumer {
     async start() {
         try {
             await this._connectDatabases();
+            await processorContainer.repositories.metricsRepository.ensureSchema();
             this.channel = await this._rabbitmq.connect();
             const prefetch = this._config.consumer?.prefetch || 10;
             this.channel.prefetch(prefetch); // Concurrent message prefetch limit
@@ -65,6 +71,7 @@ class EventConsumer {
             });
 
             this.channel.on('close', () => {
+                this.health.subscribed = false;
                 this._logger.warn('Consumer channel closed unexpectedly');
                 if (this.isRunning) this._reconnect();
             });
@@ -72,27 +79,43 @@ class EventConsumer {
             this._logger.info(`Started consuming from queue: ${this._config.rabbitmq.queue}`);
             this.isRunning = true;
             await alertsContainer.repositories.alertRepository.ensureSchema();
-            await this._alertEvaluator.evaluateAll();
-            this._alertTimer = setInterval(
-                () => this._alertEvaluator.evaluateAll().catch((error) => this._logger.error('Alert evaluation failed:', error)),
-                30_000
-            );
+            this._stopNotifications = alertsContainer.services.notificationDispatcher.start(
+                alertsContainer.repositories.alertRepository, this._logger);
+            let evaluating = false;
+            const evaluate = async () => {
+                if (evaluating) return;
+                evaluating = true;
+                try {
+                    if (await this._alertEvaluator.evaluateAll()) this.health.lastEvaluation = Date.now();
+                } catch (error) {
+                    this._logger.error('Alert evaluation failed', error);
+                } finally {
+                    evaluating = false;
+                }
+            };
+            await evaluate();
+            this._alertTimer = setInterval(evaluate, 30_000);
             await syntheticsContainer.repositories.syntheticRepository.ensureSchema();
-            await syntheticsContainer.services.syntheticService.runDue();
-            this._syntheticTimer = setInterval(
-                () => syntheticsContainer.services.syntheticService.runDue().catch((error) => this._logger.error('Synthetic check evaluation failed:', error)),
-                30_000
-            );
+            await syntheticsContainer.repositories.journeyRepository.ensureSchema();
+            this._stopScheduler = startScheduler(syntheticsContainer.services, this._logger);
 
-            // RabbitMQ queue subscriber handler
-            await this.channel.consume(
-                this._config.rabbitmq.queue,
-                async (msg) => {
-                    if (msg !== null) await this._handleMessage(msg);
-                },
-                { noAck: false, consumerTag: `consumer-${Date.now()}` }
-            );
+            let recovering = false;
+            const recover = async () => {
+                if (recovering) return;
+                recovering = true;
+                try {
+                    await this._processorService.reconcilePending();
+                    this.health.heartbeat = Date.now();
+                } catch (error) {
+                    this._logger.error('Metrics recovery failed:', error);
+                } finally {
+                    recovering = false;
+                }
+            };
+            this._recoveryTimer = setInterval(recover, 10_000);
+            void recover();
 
+            await this._subscribe(this.channel);
             this._logger.info('Event consumer is running');
         } catch (error) {
             this._logger.error('Failed to start consumer:', error);
@@ -104,14 +127,15 @@ class EventConsumer {
     async _cleanup() {
         try {
             this.isRunning = false;
+            this.health.subscribed = false;
+            clearInterval(this._recoveryTimer);
             if (this._alertTimer) {
                 clearInterval(this._alertTimer);
                 this._alertTimer = null;
             }
-            if (this._syntheticTimer) {
-                clearInterval(this._syntheticTimer);
-                this._syntheticTimer = null;
-            }
+            this._stopNotifications?.();
+            this._stopScheduler?.();
+            this._stopScheduler = null;
             if (this.channel) {
                 await this.channel.close();
                 this.channel = null
@@ -161,17 +185,12 @@ class EventConsumer {
             });
 
             this.channel.on('close', () => {
+                this.health.subscribed = false;
                 this._logger.warn('Consumer channel closed unexpectedly');
                 if (this.isRunning) this._reconnect();
             });
 
-            await this.channel.consume(
-                this._config.rabbitmq.queue,
-                async (msg) => {
-                    if (msg !== null) await this._handleMessage(msg)
-                },
-                { noAck: false, consumerTag: `consumer-${Date.now()}` }
-            )
+            await this._subscribe(this.channel);
         } catch (error) {
             this._logger.error('Failed to reconnect:', error);
             if (this.isRunning) {
@@ -180,43 +199,44 @@ class EventConsumer {
         }
     }
 
-    async _handleMessage(msg) {
+    async _subscribe(channel) {
+        // Delivery tags belong to the original channel, including after a reconnect.
+        await channel.consume(this._config.rabbitmq.queue, msg => {
+            if (!msg) {
+                this.health.subscribed = false;
+                void channel.close().catch(() => {});
+                return;
+            }
+            if (msg.properties.timestamp) this.health.lastDeliveryLagMs = Math.max(0, Date.now() - 1000 * msg.properties.timestamp);
+            this._handleMessage(msg, channel).catch(error =>
+                this._logger.error('Delivery channel failed:', error));
+        }, { noAck: false, consumerTag: `consumer-${Date.now()}` });
+        this.health.subscribed = true;
+    }
+
+    async _handleMessage(msg, channel) {
         if (!this._circuitBreaker.allowRequest()) {
             this._logger.warn('Circuit breaker open, requeuing message');
-            this.channel.nack(msg, false, true);
+            channel.nack(msg, false, true);
             return;
         }
 
-        const startTime = Date.now();
         let messageData = null;
 
         try {
             messageData = this._parseMessage(msg);
 
-            // Idempotency
-            if (this._processedIds.has(messageData.messageId)) {
-                this._logger.debug('Duplicate message skipped', { messageId: messageData.messageId });
-                this.channel.ack(msg);
-                return;
-            }
-
             await this._processMessage(messageData);
 
-            this.channel.ack(msg);
-            this._circuitBreaker.onSuccess();
-            this._stats.processed++
-            this._stats.lastProcessedAt = new Date();
-
-            this._processedIds.add(messageData.messageId);
-            if (this._processedIds.size > 100_000) {
-                const first = this._processedIds.values().next().value // [2,3,4]
-                this._processedIds.delete(first)
-            };
-
-            this._poisonMessages.delete(messageData.type);
         } catch (error) {
-            await this._handleProcessingError(error, msg, messageData, startTime)
+            return this._handleProcessingError(error, msg, messageData, channel);
         }
+
+        channel.ack(msg);
+        this._circuitBreaker.onSuccess();
+        this._stats.processed++;
+        this._stats.lastProcessedAt = new Date();
+        this._poisonMessages.delete(messageData.type);
     }
 
     _parseMessage(msg) {
@@ -250,8 +270,7 @@ class EventConsumer {
         }
     };
 
-    async _handleProcessingError(error, msg, messageData, startTime) {
-        const messgeId = messageData?.messageId || msg.properties?.messageId || 'unknown';
+    async _handleProcessingError(error, msg, messageData, channel) {
         const retryCount = messageData?.retryCount || 0;
         this._circuitBreaker.onFailure();
         this._stats.failed++;
@@ -263,66 +282,14 @@ class EventConsumer {
             this._logger.error('Poison message pattern detected', { eventType, consecutiveFailures: poisonCount });
         };
 
-        // Non-retryable errors go straight to DLQ
-        if (!isRetryable(error) || !this._retryStrategy.shouldRetry(retryCount)) {
-            await this._sendToDLQ(msg, error, retryCount >= this._retryStrategy.maxRetries ? 'MAX_RETRIES_EXCEEDED' : 'NON_RETRYABLE');
-            return;
-        }
-
-        await this._retryMessage(msg, retryCount);
-    };
-
-    async _sendToDLQ(msg, error, reason) {
-        try {
-            const dlqName = `${this._config.rabbitmq.queue}.dlq`;
-            this.channel.sendToQueue(dlqName, msg.content, {
-                ...msg.properties,
-                persistent: true,
-                headers: {
-                    ...msg.properties.headers,
-                    'x-dlq-reason': reason,
-                    'x-dlq-error': error.message,
-                    'x-dlq-timestamp': Date.now(),
-                    'x-original-queue': this._config.rabbitmq.queue,
-                },
-            })
-
-            this.channel.ack(msg);
-            this._stats.dlqRouted++
-        } catch (error) {
-            this._logger.error('Failed to send message to DLQ:', error);
-            this.channel.nack(msg, false, false);
-        }
-    };
-
-    async _retryMessage(msg, retryCount) {
-        const delay = this._retryStrategy.delay(retryCount)
-
-        const retryHeaders = {
-            ...msg.properties.headers,
-            'x-retry-count': retryCount + 1,
-            'x-retry-timestamp': Date.now(),
-            'x-retry-delay': delay,
-            'x-original-queue': this._config.rabbitmq.queue,
-        };
-
-        setTimeout(() => {
-            try {
-                this.channel.sendToQueue(this._config.rabbitmq.queue, msg.content, { ...msg.properties, headers: retryHeaders });
-                this._logger.info('Message scheduled for retry', {
-                    messageId: msg.properties.messageId,
-                    retryCount: retryCount + 1,
-                    delay,
-                });
-            } catch (error) {
-                this._logger.error('Failed to schedule retry:', error);
-                this._sendToDLQ(msg, error, 'RETRY_FAILED');
-            }
-        }, delay);
-
-        this.channel.ack(msg);
-        this._stats.retried++;
-    };
+        const retry = isRetryable(error) && this._retryStrategy.shouldRetry(retryCount);
+        const options = retry
+            ? { retryCount, delay: this._retryStrategy.delay(retryCount) }
+            : { error, reason: retryCount >= this._retryStrategy.maxRetries ? 'MAX_RETRIES_EXCEEDED' : 'NON_RETRYABLE' };
+        await transferDelivery(channel, this._config.rabbitmq.queue, msg, options);
+        if (retry) this._stats.retried++;
+        else this._stats.dlqRouted++;
+    }
 
     async stop() {
         try {
@@ -364,6 +331,9 @@ const consumer = new EventConsumer({
     circuitBreaker,
     alertEvaluator: alertsContainer.services.alertEvaluator,
 });
+
+export const checkReadiness = readiness({ mongodb, postgres, rabbitmq,
+    queue: config.rabbitmq.queue, worker: () => consumer.health });
 
 async function startConsumerWithRetry() {
     const startupRetry = new RetryStrategy({ maxRetries: 5, baseDelayMs: 5000, maxDelayMs: 30_000 });
@@ -419,6 +389,11 @@ process.on('unhandledRejection', (reason, promise) => {
 });
 
 if (process.argv[1] && (process.argv[1].includes('consumer.js') || process.argv[1].includes('consumer'))) {
+    createServer(async (_req, res) => {
+        const report = await checkReadiness();
+        res.writeHead(report.ready ? 200 : 503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify(report));
+    }).listen(5001, '127.0.0.1');
     startConsumerWithRetry();
 }
 

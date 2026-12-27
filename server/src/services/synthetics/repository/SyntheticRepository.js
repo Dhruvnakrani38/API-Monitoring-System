@@ -1,3 +1,5 @@
+import { claimDue } from './schedule.js';
+
 export class SyntheticRepository {
     constructor({ postgres }) { this.postgres = postgres; }
 
@@ -26,6 +28,7 @@ export class SyntheticRepository {
                 created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
+            ALTER TABLE synthetic_checks ADD COLUMN IF NOT EXISTS scheduled_until TIMESTAMPTZ;
             CREATE INDEX IF NOT EXISTS idx_synthetic_checks_client ON synthetic_checks(client_id, enabled);
 
             ALTER TABLE synthetic_checks ADD COLUMN IF NOT EXISTS headers JSONB DEFAULT '{}'::jsonb;
@@ -63,8 +66,8 @@ export class SyntheticRepository {
         return (await this.postgres.query({ text: `SELECT * FROM synthetic_checks ${where} ORDER BY created_at DESC`, values })).rows;
     }
 
-    async due() {
-        return (await this.postgres.query(`SELECT * FROM synthetic_checks WHERE enabled = TRUE AND (last_run_at IS NULL OR last_run_at + (interval_seconds * INTERVAL '1 second') <= CURRENT_TIMESTAMP) ORDER BY last_run_at NULLS FIRST LIMIT 100`)).rows;
+    due(limit) {
+        return claimDue(this.postgres, 'check', limit);
     }
 
     async create(check) {
@@ -140,13 +143,14 @@ export class SyntheticRepository {
 
         return (await this.postgres.query({
             text: `UPDATE synthetic_checks SET 
-                  last_run_at = CURRENT_TIMESTAMP, 
+                  last_run_at = CURRENT_TIMESTAMP, scheduled_until = CASE
+                      WHEN scheduled_until = $5::timestamptz THEN NULL ELSE scheduled_until END,
                   updated_at = CURRENT_TIMESTAMP,
                   consecutive_failures = $2,
                   consecutive_successes = $3,
                   status = $4
                   WHERE id = $1 RETURNING *`,
-            values: [id, consecutiveFailures, consecutiveSuccesses, newStatus],
+            values: [id, consecutiveFailures, consecutiveSuccesses, newStatus, check.claim_until],
         })).rows[0];
     }
 

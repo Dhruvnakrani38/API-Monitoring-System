@@ -53,6 +53,7 @@ test('upsertEndpointMetrics divides the complete weighted average numerator', as
   });
 
   await repo.upsertEndpointMetrics({
+    eventId: 'event-1',
     clientId: 'client-1',
     serviceName: 'demo-api',
     endpoint: '/endpoint',

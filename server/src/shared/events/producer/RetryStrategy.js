@@ -25,9 +25,10 @@ export function isRetryable(err) {
     }
 
     const msg = (err.message || '').toLowerCase()
-    const code = (err.code || '').toUpperCase();
+    const code = String(err.code ?? '').toUpperCase();
 
-    if (code === 'ENOTFOUND') return true;
+    // PostgreSQL connection failures, serialization conflicts, deadlocks and restart.
+    if (/^(08...|40001|40P01|57P0[123]|ENOTFOUND)$/.test(code)) return true;
 
     return RETRYABLE_PATTERNS.some(
         (p) => msg.includes(p.toLowerCase()) || code.includes(p.toUpperCase())

@@ -10,6 +10,26 @@ jobs:
   backend-ci:
     name: Backend Service CI
     runs-on: ubuntu-latest
+    services:
+      mongo:
+        image: mongo:6.0
+        ports: ['27017:27017']
+      postgres:
+        image: postgres:15-alpine
+        env:
+          POSTGRES_PASSWORD: test_only
+        ports: ['5432:5432']
+      rabbitmq:
+        image: rabbitmq:3-alpine
+        env:
+          RABBITMQ_DEFAULT_USER: test
+          RABBITMQ_DEFAULT_PASS: test_only
+        ports: ['5672:5672']
+        options: --health-cmd "rabbitmq-diagnostics -q check_port_connectivity" --health-interval 5s --health-retries 12
+    env:
+      PW_TEST_MONGO_URL: mongodb://127.0.0.1:27017/pw_test
+      PW_TEST_PG_URL: postgres://postgres:test_only@127.0.0.1:5432/postgres
+      PW_TEST_AMQP_URL: amqp://test:test_only@127.0.0.1:5672
     steps:
       - name: Checkout Repository
         uses: actions/checkout@v4
@@ -31,6 +51,7 @@ jobs:
           cd server
           node --check src/server.js
           node --check src/services/processor/consumer.js
+          node --test tests/*.test.js
 
   frontend-ci:
     name: Frontend Dashboard CI
@@ -54,6 +75,7 @@ jobs:
       - name: Build React/Vite Frontend
         run: |
           cd dashboard
+          node --test tests/*.test.js
           npm run build
 
   synthetic-verification-gate:
@@ -74,9 +96,4 @@ jobs:
         env:
           PULSEWATCH_URL: ${{ secrets.PULSEWATCH_URL || 'https://api-monitoring-system-production-b5ad.up.railway.app' }}
           PULSEWATCH_TOKEN: ${{ secrets.PULSEWATCH_TOKEN }}
-        run: |
-          if [ -z "$PULSEWATCH_TOKEN" ]; then
-            echo "⚠️ PULSEWATCH_TOKEN secret not configured. Skipping post-deployment verification in dry-run mode."
-          else
-            node scripts/pulsewatch-ci.js --url "$PULSEWATCH_URL" --token "$PULSEWATCH_TOKEN"
-          fi
+        run: node scripts/pulsewatch-ci.js

@@ -1,9 +1,16 @@
 import { Card, CardContent } from './ui';
 import { TrendingUp, Clock, AlertTriangle, CheckCircle2, Layers, Zap, Gauge, ShieldCheck } from 'lucide-react';
+import panel from '../styles/modules/pages/PageComponents.module.scss';
 import styles from '../styles/modules/StatsGrid.module.scss';
 
 // Ye component summary metrics ko icon aur progress styling wale cards mein badalta hai.
 function StatsGrid({ stats }) {
+    if (!stats) return <p role="status" className={panel.slaBanner}>Dashboard statistics are unavailable.</p>;
+    if (!stats.totalHits) return <p role="status" className={panel.slaBanner}>
+        {stats.sla?.status === 'unavailable' ? 'Measurements are unavailable.' : 'No requests in this range.'}
+    </p>;
+    const measured = stats.percentiles && ['compliant', 'breached'].includes(stats.sla?.status)
+        && Number.isFinite(stats.sla.uptimePercentage) && Number.isFinite(stats.sla.latencyCompliancePercentage);
     const successRate = 100 - stats.errorRate;
 
     // Har metric ke liye display value, icon aur color classes taiyar karo.
@@ -48,10 +55,10 @@ function StatsGrid({ stats }) {
             textClass: styles.textGreen,
             progressClass: styles.progressGreen,
         },
-        {
+        ...(measured ? [{
             title: 'P95 Tail Latency',
-            value: `${(stats.percentiles?.p95 ?? stats.avgLatency).toFixed(1)} ms`,
-            subtitle: `P99: ${(stats.percentiles?.p99 ?? stats.avgLatency).toFixed(1)}ms · P50: ${(stats.percentiles?.p50 ?? stats.avgLatency).toFixed(1)}ms`,
+            value: `${stats.percentiles.p95.toFixed(1)} ms`,
+            subtitle: `P99: ${stats.percentiles.p99.toFixed(1)}ms · P50: ${stats.percentiles.p50.toFixed(1)}ms`,
             icon: Gauge,
             gradientClass: styles.gradientPurple,
             bgClass: styles.bgPurple,
@@ -60,14 +67,14 @@ function StatsGrid({ stats }) {
         },
         {
             title: 'SLA Availability',
-            value: `${(stats.sla?.uptimePercentage ?? successRate).toFixed(2)}%`,
-            subtitle: `Target: ${stats.sla?.targetUptime ?? 99.9}% (${stats.sla?.isUptimeCompliant !== false ? 'Meeting SLA' : 'Breached'})`,
+            value: `${stats.sla.uptimePercentage.toFixed(2)}%`,
+            subtitle: `Target: ${stats.sla?.targetUptime ?? 99.9}% (${stats.sla.isUptimeCompliant ? 'Meeting SLA' : 'Breached'})`,
             icon: ShieldCheck,
-            gradientClass: stats.sla?.isUptimeCompliant !== false ? styles.gradientGreen : styles.gradientRed,
-            bgClass: stats.sla?.isUptimeCompliant !== false ? styles.bgGreen : styles.bgRed,
-            textClass: stats.sla?.isUptimeCompliant !== false ? styles.textGreen : styles.textRed,
-            progressClass: stats.sla?.isUptimeCompliant !== false ? styles.progressGreen : styles.progressRed,
-        },
+            gradientClass: stats.sla.isUptimeCompliant ? styles.gradientGreen : styles.gradientRed,
+            bgClass: stats.sla.isUptimeCompliant ? styles.bgGreen : styles.bgRed,
+            textClass: stats.sla.isUptimeCompliant ? styles.textGreen : styles.textRed,
+            progressClass: stats.sla.isUptimeCompliant ? styles.progressGreen : styles.progressRed,
+        }] : []),
         {
             title: 'Unique Services',
             value: stats.uniqueServices,
@@ -91,6 +98,7 @@ function StatsGrid({ stats }) {
     ];
 
     return (
+        <>
         <div className={styles.container}>
             {/* Configured metrics ko individual cards mein render karo. */}
             {statCards.map((stat) => {
@@ -125,6 +133,46 @@ function StatsGrid({ stats }) {
                 );
             })}
         </div>
+        {measured ? (
+                <div className={panel.slaBanner}>
+                    <div className={panel.slaItem}>
+                        <span className={panel.slaLabel}>Uptime SLA Compliance</span>
+                        <div className={panel.slaValueRow}>
+                            <span className={panel.slaValue}>{stats.sla.uptimePercentage.toFixed(2)}%</span>
+                            <span className={`${panel.slaBadge} ${stats.sla.isUptimeCompliant ? panel.badgeSuccess : panel.badgeDanger}`}>
+                                {stats.sla.isUptimeCompliant ? `Meeting ${stats.sla?.targetUptime ?? 99.9}% Target` : 'SLA Breached'}
+                            </span>
+                        </div>
+                    </div>
+                    <div className={panel.slaDivider} />
+                    <div className={panel.slaItem}>
+                        <span className={panel.slaLabel}>Latency SLA (≤ 500ms)</span>
+                        <div className={panel.slaValueRow}>
+                            <span className={panel.slaValue}>{stats.sla.latencyCompliancePercentage.toFixed(1)}%</span>
+                            <span className={`${panel.slaBadge} ${stats.sla.isLatencyCompliant ? panel.badgeSuccess : panel.badgeDanger}`}>
+                                {stats.sla.isLatencyCompliant ? 'Compliant' : 'High Latency'}
+                            </span>
+                        </div>
+                    </div>
+                    <div className={panel.slaDivider} />
+                    <div className={panel.slaItem}>
+                        <span className={panel.slaLabel}>Latency Percentiles</span>
+                        <div className={panel.percentilesRow}>
+                            <span title="Median response time">P50: <b>{stats.percentiles.p50.toFixed(1)}ms</b></span>
+                            <span title="90% of requests faster than">P90: <b>{stats.percentiles.p90.toFixed(1)}ms</b></span>
+                            <span title="95% of requests faster than">P95: <b>{stats.percentiles.p95.toFixed(1)}ms</b></span>
+                            <span title="Worst 1% of requests">P99: <b>{stats.percentiles.p99.toFixed(1)}ms</b></span>
+                        </div>
+                    </div>
+                </div>
+            ) : (
+                <p role="status" className={panel.slaBanner}>
+                    {stats.sla?.status === 'no_data'
+                        ? 'No samples for SLA or latency percentiles in this range.'
+                        : 'SLA and latency percentiles are unavailable.'}
+                </p>
+            )}
+        </>
     );
 }
 

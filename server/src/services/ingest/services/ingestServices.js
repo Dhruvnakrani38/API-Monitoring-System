@@ -22,7 +22,7 @@ export class IngestService {
      */
     async ingestApiHit(hitData) {
         try {
-            this.validateHitData(hitData);
+            const { statusCode, latencyMs } = this.validateHitData(hitData);
 
             const event = {
                 eventId: uuidv4(),
@@ -30,8 +30,8 @@ export class IngestService {
                 serviceName: hitData.serviceName,
                 endpoint: hitData.endpoint,
                 method: hitData.method.toUpperCase(),
-                statusCode: parseInt(hitData.statusCode, 10),
-                latencyMs: parseFloat(hitData.latencyMs),
+                statusCode,
+                latencyMs,
                 clientId: hitData.clientId,
                 apiKeyId: hitData.apiKeyId,
                 ip: hitData.ip || 'unknown',
@@ -100,18 +100,24 @@ export class IngestService {
 
         const validMethods = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS', 'HEAD'];
 
-        if (!validMethods.includes(hitData.method.toUpperCase())) {
+        if (typeof hitData.method !== 'string' || !validMethods.includes(hitData.method.toUpperCase())) {
             throw new AppError(`Invalid HTTP methods: ${hitData.method} `, 400)
         };
 
-        const statusCode = parseInt(hitData.statusCode, 10);
-        if (isNaN(statusCode) || statusCode < 100 || statusCode > 599) {
-            throw new AppError(`Invalid Status code : ${hitData.statusCode} `, 400)
+        // Keep decimal strings compatible, but reject partial parses and coercion of arrays or booleans.
+        const numeric = value => {
+            if (typeof value === 'number') return value;
+            if (typeof value !== 'string' || !/^(?:\d+(?:\.\d*)?|\.\d+)(?:e[+-]?\d+)?$/i.test(value.trim())) return NaN;
+            return Number(value);
         };
-
-        const latency = parseFloat(hitData.latencyMs);
-        if (isNaN(latency) || latency < 0) {
-            throw new AppError(`Invalid latency : ${hitData.latencyMs} `, 400)
+        const statusCode = numeric(hitData.statusCode);
+        if (!Number.isInteger(statusCode) || statusCode < 100 || statusCode > 599) {
+            throw new AppError('Expected an HTTP status code from 100 to 599', 400);
         }
+        const latencyMs = numeric(hitData.latencyMs);
+        if (!Number.isFinite(latencyMs) || latencyMs < 0) {
+            throw new AppError('Expected a finite, nonnegative latency in milliseconds', 400);
+        }
+        return { statusCode, latencyMs };
     }
 }

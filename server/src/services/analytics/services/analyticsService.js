@@ -1,3 +1,4 @@
+import { missingMeasurements } from '../../../shared/utils/measurements.js';
 // =====================================================================
 // analyticsService.js
 // Kaam: Analytics ka core business logic yahan hota hai.
@@ -7,7 +8,7 @@
 // =====================================================================
 
 import logger from '../../../shared/config/logger.js';
-import AppError from '../../../shared/utils/AppError.js';
+import { resolveRange, splitHours } from './timeRange.js';
 
 export class AnalyticsService {
     // Constructor: metricsRepository inject karta hai (PostgreSQL wrapper).
@@ -18,46 +19,58 @@ export class AnalyticsService {
         this.apiHitRepository = apiHitRepo;
     }
 
+    async measurements(filters) {
+        // The raw collection expires after 30 days. A retained subset cannot
+        // establish compliance for a longer or older requested period.
+        if (filters.startTime && filters.startTime < Date.now() - 30 * 86_400_000) {
+            return missingMeasurements('outside_retention');
+        }
+        try {
+            const result = await this.apiHitRepository?.getLatencyPercentilesAndSla(filters);
+            return result ?? missingMeasurements('unavailable');
+        } catch (error) {
+            logger.warn('Failed to calculate SLA', { error: error.message });
+            return missingMeasurements('unavailable');
+        }
+    }
+
+    async window(clientId, filters) {
+        const range = resolveRange(filters);
+        if (!this.apiHitRepository?.getBoundaryMetrics) return range;
+        const { ranges, fullStart, fullEnd } = splitHours(range);
+        const edges = await Promise.all(ranges.map(r => this.apiHitRepository.getBoundaryMetrics(clientId, r)));
+        return { ...range, fullStart, fullEnd, edges: edges.flat() };
+    }
+
+    async getDashboard(clientId, filters) {
+        // Share a single clock reading and boundary snapshot across every panel.
+        const window = await this.window(clientId, filters);
+        const panels = await Promise.allSettled([
+            this.getOverallStats(clientId, window),
+            this.getTopEndpoints(clientId, { ...window, limit: null }),
+            this.getTimeSeries(clientId, { ...window, limit: 24 }),
+        ]);
+        const [stats, topEndpoints, recentActivity] = panels.map(panel =>
+            panel.status === 'fulfilled' ? panel.value : null);
+        return {
+            stats, topEndpoints, recentActivity,
+            recentActitivy: recentActivity, // Older dashboard clients read this spelling.
+            timeRange: { start: window.startTime, end: window.endTime },
+            partialHistory: window.startTime < Date.now() - 30 * 86_400_000,
+        };
+    }
+
     // getOverallStats: Diye gaye clientId aur time range ke liye overall API stats return karta hai.
     // Total hits, error hits, success hits, error rate, avg latency, unique services/endpoints.
     // Reusable: AnalyticsController ke getStats aur getDashboard dono me use hota hai.
     async getOverallStats(clientId, filters = {}) {
         try {
-            // Time range parse karo (default: last 24 hours)
-            const { startTime, endTime } = this.parseTimeFilters(filters);
-
+            const window = filters.edges ? filters : await this.window(clientId, filters);
+            const { startTime, endTime, edges } = window;
             const stats = await this.metricsRepository.getOverallStats(
-                clientId,
-                startTime,
-                endTime
-            )
-
-            let percentiles = { p50: 0, p90: 0, p95: 0, p99: 0 };
-            let sla = {
-                uptimePercentage: 100,
-                targetUptime: 99.9,
-                isUptimeCompliant: true,
-                latencyCompliancePercentage: 100,
-                targetLatencyMs: 500,
-                isLatencyCompliant: true,
-                status: 'compliant',
-            };
-
-            if (this.apiHitRepository && typeof this.apiHitRepository.getLatencyPercentilesAndSla === 'function') {
-                try {
-                    const slaData = await this.apiHitRepository.getLatencyPercentilesAndSla({
-                        clientId,
-                        startTime,
-                        endTime,
-                    });
-                    if (slaData) {
-                        percentiles = slaData.percentiles;
-                        sla = slaData.sla;
-                    }
-                } catch (err) {
-                    logger.warn('Failed to calculate percentiles and SLA from apiHitRepository:', err.message);
-                }
-            }
+                clientId, window.fullStart ?? startTime, window.fullEnd ?? endTime, edges
+            );
+            const { percentiles, sla } = await this.measurements({ clientId, startTime, endTime });
 
             const totalHits = parseInt(stats.total_hits) || 0;
             const errorHits = parseInt(stats.error_hits) || 0;
@@ -68,8 +81,8 @@ export class AnalyticsService {
                 totalHits,
                 errorHits,
                 successHits: totalHits - errorHits,
-                errorRate: parseFloat(errorRate.toFixed(2)),
-                avgLatency: parseFloat(stats.avg_latency) || 0,
+                errorRate: totalHits ? parseFloat(errorRate.toFixed(2)) : null,
+                avgLatency: totalHits ? Number(stats.avg_latency) : null,
                 percentiles,
                 sla,
                 uniqueServices: parseInt(stats.unique_services) || 0,
@@ -85,43 +98,13 @@ export class AnalyticsService {
         }
     }
 
-    // parseTimeFilters: startTime aur endTime ko Date object me convert karta hai.
-    // Default: startTime = abse 24 ghante pehle, endTime = abhi
-    // Reusable: getOverallStats, getTopEndpoints, aur getTimeSeries me use hota hai.
-    parseTimeFilters(filters = {}) {
-        let { startTime, endTime } = filters;
-
-        if (!startTime) {
-            // Default: last 24 hours
-            startTime = new Date();
-            startTime.setHours(startTime.getHours() - 24) // Last 24 hrs
-        }
-        else {
-            startTime = new Date(startTime);
-        }
-
-
-        if (!endTime) {
-            // Default: abhi ka time
-            endTime = new Date();
-        }
-        else {
-            endTime = new Date(endTime);
-        }
-
-        return { startTime, endTime }
-
-    }
-
-    // getTopEndpoints: Sabse zyada hit hone wale endpoints return karta hai.
-    // options.limit se endpoints limit kiye ja sakte hain; null ka matlab all endpoints hai.
-    // options.startTime se filter ho sakta hai.
     async getTopEndpoints(clientId, options = {}) {
         try {
-            const { limit = 10, startTime } = options;
-            const parsedStartTime = startTime ? new Date(startTime) : null;
-
-            const endpoints = await this.metricsRepository.getTopEndpoints(clientId, limit, parsedStartTime)
+            const { limit = 10 } = options;
+            const window = options.edges ? options : await this.window(clientId, options);
+            const endpoints = await this.metricsRepository.getTopEndpoints(
+                clientId, limit, window.fullStart ?? window.startTime, window.fullEnd ?? window.endTime, window.edges
+            );
 
             // Raw DB data ko clean format me map karo
             return endpoints.map((endpoint) => ({
@@ -145,14 +128,7 @@ export class AnalyticsService {
         if (!this.apiHitRepository) throw new Error('AnalyticsService requires an apiHitRepository for endpoint details');
 
         const details = await this.apiHitRepository.getEndpointDetails(filters);
-        let slaData = null;
-        if (typeof this.apiHitRepository.getLatencyPercentilesAndSla === 'function') {
-            try {
-                slaData = await this.apiHitRepository.getLatencyPercentilesAndSla(filters);
-            } catch (err) {
-                logger.warn('Failed to calculate endpoint SLA:', err.message);
-            }
-        }
+        const { percentiles, sla } = await this.measurements(filters);
 
         const summary = details.summary || {};
         const totalRequests = Number(summary.totalRequests) || 0;
@@ -163,12 +139,12 @@ export class AnalyticsService {
                 totalRequests,
                 successfulRequests: Number(summary.successfulRequests) || 0,
                 failedRequests,
-                failureRate: totalRequests ? Number(((failedRequests / totalRequests) * 100).toFixed(2)) : 0,
-                averageLatency: Number(Number(summary.averageLatency || 0).toFixed(2)),
-                minimumLatency: Number(Number(summary.minimumLatency || 0).toFixed(2)),
-                maximumLatency: Number(Number(summary.maximumLatency || 0).toFixed(2)),
-                percentiles: slaData?.percentiles || { p50: 0, p90: 0, p95: 0, p99: 0 },
-                sla: slaData?.sla || null,
+                failureRate: totalRequests ? Number(((failedRequests / totalRequests) * 100).toFixed(2)) : null,
+                averageLatency: totalRequests ? Number(Number(summary.averageLatency).toFixed(2)) : null,
+                minimumLatency: totalRequests ? Number(Number(summary.minimumLatency).toFixed(2)) : null,
+                maximumLatency: totalRequests ? Number(Number(summary.maximumLatency).toFixed(2)) : null,
+                percentiles,
+                sla,
             },
             statusBreakdown: details.statusBreakdown.map((item) => ({
                 statusCode: Number(item._id),
@@ -183,12 +159,14 @@ export class AnalyticsService {
     // Dashboard ke chart data ke liye use hota hai.
     async getTimeSeries(clientId, filters = {}) {
         try {
-            const { serviceName, endpoint, startTime, endTime, limit = 100 } = filters;
-
-            // Time filters parse karo
-            const { endTime: end_time, startTime: start_time } = this.parseTimeFilters({ startTime, endTime });
-
-            const metrics = await this.metricsRepository.getMetrics({ clientId, serviceName, endpoint, startTime: start_time, endTime: end_time, limit })
+            const { serviceName, endpoint, limit = 100 } = filters;
+            const window = filters.edges ? filters : await this.window(clientId, filters);
+            const metrics = await this.metricsRepository.getMetrics({
+                clientId, serviceName, endpoint, limit,
+                startTime: window.fullStart ?? window.startTime,
+                endTime: window.fullEnd ?? window.endTime,
+                edges: window.edges,
+            });
 
             // Raw DB rows ko clean format me map karo
             return metrics.map((metric) => ({

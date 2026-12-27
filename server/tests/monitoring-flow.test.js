@@ -1,0 +1,140 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:net';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { fileURLToPath } from 'node:url';
+import amqp from 'amqplib';
+import bcrypt from 'bcryptjs';
+import mongoose from 'mongoose';
+import pg from 'pg';
+
+const { PW_TEST_MONGO_URL, PW_TEST_PG_URL, PW_TEST_AMQP_URL } = process.env;
+const skip = !PW_TEST_MONGO_URL || !PW_TEST_PG_URL || !PW_TEST_AMQP_URL;
+
+test('live API login, ingest, queue, databases, dashboard, journeys and verification gate',
+    { skip, timeout: 60000 }, async t => {
+        const name = 'test_' + randomUUID().replaceAll('-', '');
+        const cleanup = [];
+        t.after(async () => {
+            for (const release of cleanup.reverse()) await release();
+        });
+        const db = await mongoose.createConnection(PW_TEST_MONGO_URL, { dbName: name, serverSelectionTimeoutMS: 5000 }).asPromise();
+        cleanup.push(() => db.dropDatabase().finally(() => db.close()));
+        const pgUrl = new URL(PW_TEST_PG_URL);
+        pgUrl.searchParams.set('options', '-c search_path=' + name);
+        const sql = new pg.Pool({ connectionString: pgUrl.href });
+        await sql.query('CREATE SCHEMA ' + name);
+        cleanup.push(() => sql.query('DROP SCHEMA ' + name + ' CASCADE').finally(() => sql.end()));
+        const broker = await amqp.connect(PW_TEST_AMQP_URL);
+        cleanup.push(() => broker.close());
+        const admin = await broker.createChannel();
+        cleanup.push(async () => {
+            for (const suffix of ['.retry', '.dlq', '']) await admin.deleteQueue(name + suffix);
+        });
+        const server = createServer().listen(0, '127.0.0.1');
+        await once(server, 'listening');
+        const port = server.address().port;
+        server.close();
+        const origin = 'http://127.0.0.1:' + port;
+        const child = spawn(process.execPath, ['src/server.js'], {
+            cwd: fileURLToPath(new URL('../', import.meta.url)),
+            env: {
+                ...process.env, NODE_ENV: 'test', PORT: String(port), JWT_SECRET: randomUUID(),
+                MONGO_URI: PW_TEST_MONGO_URL, MONGO_DB_NAME: name, DATABASE_URL: pgUrl.href, PG_SSL: 'false',
+                RABBITMQ_URL: PW_TEST_AMQP_URL, RABBITMQ_QUEUE: name,
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let logs = '';
+        const capture = data => { logs = (logs + data).slice(-3000); };
+        child.stdout.on('data', capture);
+        child.stderr.on('data', capture);
+        cleanup.push(async () => {
+            if (child.exitCode === null && child.signalCode === null) {
+                const exited = once(child, 'exit');
+                child.kill();
+                await exited;
+            }
+        });
+        async function until(predicate) {
+            for (let i = 0; i < 120 && child.exitCode === null; i++) {
+                if (await predicate()) return;
+                await sleep(100);
+            }
+            assert.fail('Worker did not reach expected state. ' + logs.replaceAll(PW_TEST_MONGO_URL, '[database]'));
+        }
+        await until(() => logs.includes('Event consumer is running'));
+        await until(async () => (await fetch(origin + '/ready')).ok);
+        const { checks } = await (await fetch(origin + '/ready')).json();
+        assert.ok(checks.processor.lastEvaluation && checks.processor.heartbeat);
+        assert.equal(checks.rabbitMQ.deadLetters, 0);
+        assert.equal(checks.postgreSQL.failedNotifications, 0);
+        const clientId = new mongoose.Types.ObjectId();
+        const username = 'testuser';
+        const password = 'ExampleA1!' + randomUUID();
+        const key = randomUUID();
+        await db.collection('clients').insertOne({ _id: clientId, name: 'Test', slug: 'test', isActive: true });
+        await db.collection('users').insertOne({ username, email: 'testuser@example.invalid', password: await bcrypt.hash(password, 4),
+            role: 'client_admin', clientId, isActive: true, isApproved: true, approvalStatus: 'approved',
+            permissions: { canViewAnalytics: true } });
+        await db.collection('api_keys').insertOne({ keyValue: key, clientId, isActive: true, permissions: { canIngest: true } });
+        let token;
+        async function request(path, body) {
+            const response = await fetch(origin + '/api/' + path, {
+                method: body ? 'POST' : 'GET', body: JSON.stringify(body),
+                headers: { 'content-type': 'application/json', ...(token && { authorization: 'Bearer ' + token }),
+                    ...(path === 'hit' && { 'x-api-key': key }) },
+            });
+            const json = await response.json();
+            assert.equal(response.ok, true, path + ': ' + json.message);
+            return json.data;
+        }
+        token = (await request('auth/login', { username, password })).token;
+        assert.equal((await request('analytics/dashboard')).stats.sla.status, 'no_data');
+        assert.equal((await request('synthetics/trigger-all', {})).status, 'skipped');
+        const result = await request('hit', { method: 'GET', endpoint: '/test', serviceName: 'probe', statusCode: 500, latencyMs: 0 });
+        assert.equal(result.status, 'queued');
+        await until(async () => (await sql.query('SELECT total_hits FROM endpoint_metrics')).rows[0]?.total_hits === 1);
+        const view = await request('analytics/dashboard');
+        assert.equal(view.stats.sla.status, 'breached');
+        assert.equal(view.stats.percentiles.p95, 0);
+        assert.equal(view.stats.errorHits, 1);
+        assert.equal(view.topEndpoints[0].totalHits, 1);
+        assert.equal(view.recentActivity[0].totalHits, 1);
+        const url = origin + '/health';
+        const journey = await request('journeys', { name: 'scheduled', steps: [{ name: 'health', url }] });
+        await until(async () => (await request('journeys/' + journey.id + '/runs'))[0]?.success);
+        await request('synthetics', { name: 'local', url });
+        assert.equal((await request('synthetics/trigger-all', {})).status, 'passed');
+
+        await request('alerts/rules', { name: 'private', metric: 'error_count', operator: '>', threshold: 10, windowMinutes: 5 });
+        const other = new mongoose.Types.ObjectId();
+        await db.collection('clients').insertOne({ _id: other, name: 'Other', slug: 'other', isActive: true });
+        await db.collection('users').insertOne({ username: 'otheruser', email: 'otheruser@example.invalid', password: await bcrypt.hash(password, 4),
+            role: 'client_admin', clientId: other, isActive: true, isApproved: true, approvalStatus: 'approved',
+            permissions: { canViewAnalytics: true } });
+        token = (await request('auth/login', { username: 'otheruser', password })).token;
+        for (const path of ['alerts/rules', 'alerts/incidents', 'synthetics', 'journeys', 'journeys/' + journey.id + '/runs']) {
+            assert.deepEqual(await request(path + '?clientId=' + clientId), [], path);
+        }
+        assert.equal((await request('synthetics/trigger-all', { clientId: String(clientId) })).status, 'skipped');
+        assert.equal((await request('analytics/dashboard')).stats.sla.status, 'no_data');
+        assert.ok(!logs.includes(key) && !logs.includes(password) && !logs.includes(token));
+
+        const probe = async () => {
+            const monitor = spawn(process.execPath, [fileURLToPath(new URL('../scripts/check-ready.mjs', import.meta.url)), origin]);
+            return (await once(monitor, 'exit'))[0];
+        };
+        assert.equal(await probe(), 0);
+        await admin.deleteQueue(name);
+        await until(async () => (await fetch(origin + '/ready')).status === 503);
+        assert.ok((await fetch(origin + '/health')).ok);
+        assert.equal(await probe(), 1);
+        await until(async () => (await fetch(origin + '/ready')).ok);
+        assert.equal(await probe(), 0);
+        admin.sendToQueue(name + '.dlq', Buffer.from('test'));
+        assert.equal(await probe(), 2);
+    });

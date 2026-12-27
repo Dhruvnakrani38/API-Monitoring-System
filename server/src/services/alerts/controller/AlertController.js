@@ -12,6 +12,7 @@ export class AlertController {
         const isSuperAdmin = await this.authService.checkSuperAdminPermissions(req.user.userId);
         const requested = req.query.clientId || req.body?.clientId;
         const clientId = isSuperAdmin ? requested : req.user.clientId;
+        if (!isSuperAdmin && !clientId) throw new AppError('No client associated with your account', 403);
         if (required && !clientId) throw new AppError('clientId is required', 400);
         if (!clientId) return { clientId: null, isSuperAdmin };
         if (!/^[0-9a-fA-F]{24}$/.test(clientId)) throw new AppError('Invalid clientId format', 400);
@@ -45,9 +46,12 @@ export class AlertController {
 
     async testWebhook(req, res, next) {
         try {
+            const scope = await this.resolveClientId(req);
+            this.canManage(req, scope.isSuperAdmin);
             const { channel, url } = req.body;
             if (!url) throw new AppError('Webhook URL is required', 400);
             const result = await this.alertService.testWebhook({ channel, url });
+            if (!result?.success) throw new AppError('Test delivery failed', 502);
             res.json(ResponseFormatter.success(result, 'Test alert notification sent'));
         } catch (error) {
             next(error);

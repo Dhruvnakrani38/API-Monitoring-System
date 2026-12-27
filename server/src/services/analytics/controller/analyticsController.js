@@ -8,7 +8,7 @@
 
 import ResponseFormatter from '../../../shared/utils/responseFormatter.js';
 import AppError from '../../../shared/utils/AppError.js';
-import logger from '../../../shared/config/logger.js';
+import { resolveRange } from '../services/timeRange.js';
 
 
 export class AnalyticsController {
@@ -31,7 +31,6 @@ export class AnalyticsController {
     async getStats(req, res, next) {
         try {
             const { startTime, endTime } = req.query;
-            const clientId = req.user.clientId;
 
             // Permission check: kya user analytics dekh sakta hai?
             const isAdmin = await this.ensureCanViewAnalytics(req);
@@ -55,27 +54,7 @@ export class AnalyticsController {
     // Reusable: getStats aur getDashboard dono me use hota hai.
     // Unix timestamp ya ISO string dono accept karta hai.
     validateTimeRange(startTime, endTime) {
-        const parseValue = v => {
-            if (v === undefined || v === null || v === '') return null;
-            if (/^\d+$/.test(String(v))) return Number(v);
-            const parsed = Date.parse(String(v));
-            return Number.isNaN(parsed) ? NaN : parsed;
-        };
-
-        const start = parseValue(startTime);
-        const end = parseValue(endTime);
-
-        // Agar invalid date diya to 400 error
-        if ((startTime && Number.isNaN(start)) || (endTime && Number.isNaN(end))) {
-            throw new AppError('Invalid time format', 400);
-        }
-
-        // Start > End bhi invalid hai
-        if (start !== null && end !== null && start > end) {
-            throw new AppError('Invalid time range: start > end', 400);
-        }
-
-        return { startTime: start, endTime: end };
+        return resolveRange({ startTime, endTime });
     }
 
     // ensureCanViewAnalytics: Permission check karta hai.
@@ -154,27 +133,12 @@ export class AnalyticsController {
     async getDashboard(req, res, next) {
         try {
             const { startTime, endTime } = req.query;
-            const clientId = req.user.clientId;
 
             const isSuperAdmin = await this.ensureCanViewAnalytics(req);
             const finalClientId = await this.resolveFinalClientId(req, isSuperAdmin);
             const timeRange = this.validateTimeRange(startTime, endTime);
 
-            // Teen parallel calls - agar ek fail ho to bhi baki ka data milega (allSettled)
-            const result = await Promise.allSettled([
-                this.analyticsService.getOverallStats(finalClientId, timeRange),
-                this.analyticsService.getTopEndpoints(finalClientId, { limit: null, startTime: timeRange.startTime }),
-                this.analyticsService.getTimeSeries(finalClientId, { ...timeRange, limit: 24 }),
-            ]);
-
-            // Fulfilled ho to value lo, rejected ho to null
-            const [stats, topEndpoints, recentTimeSeries] = result.map((item) => item.status === "fulfilled" ? item.value : null)
-
-            const dashboard = {
-                stats,
-                topEndpoints,
-                recentActitivy: recentTimeSeries
-            }
+            const dashboard = await this.analyticsService.getDashboard(finalClientId, timeRange);
 
             res.status(200).json(
                 ResponseFormatter.success(dashboard, "Dashboard data retrieved successfully", 200)
@@ -201,8 +165,7 @@ export class AnalyticsController {
                 serviceName,
                 endpoint,
                 method,
-                startTime: timeRange.startTime ? new Date(timeRange.startTime) : null,
-                endTime: timeRange.endTime ? new Date(timeRange.endTime) : null,
+                ...timeRange,
             });
 
             res.status(200).json(ResponseFormatter.success(details, 'Endpoint details retrieved successfully', 200));

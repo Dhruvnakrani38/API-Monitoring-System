@@ -9,6 +9,14 @@ import dotenv from "dotenv";
 // .env file load karne ke liye
 dotenv.config();
 
+if (process.env.NODE_ENV === 'production') {
+    const required = ['MONGO_URI', 'RABBITMQ_URL', 'JWT_SECRET'];
+    if (!process.env.DATABASE_URL) required.push('PG_PASSWORD');
+    const missing = required.filter(key => !process.env[key]?.trim());
+    if (missing.length) throw new Error('Missing production settings ' + missing.join(', '));
+    if (process.env.JWT_SECRET.length < 32) throw new Error('Production JWT_SECRET must contain at least 32 characters');
+}
+
 const config = {
     // 🖥️ Server Environment Configuration
     // Kaam: Development vs Production mode aur HTTP port identify karta hai

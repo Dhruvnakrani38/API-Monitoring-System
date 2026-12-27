@@ -12,6 +12,7 @@ export class JourneyController {
         const isSuperAdmin = await this.authService.checkSuperAdminPermissions(req.user.userId);
         const requested = req.query.clientId || req.body?.clientId;
         const clientId = isSuperAdmin ? requested : req.user.clientId;
+        if (!isSuperAdmin && !clientId) throw new AppError('No client associated with your account', 403);
         if (required && !clientId) throw new AppError('clientId is required', 400);
         if (!clientId) return { clientId: null, isSuperAdmin };
         if (!/^[0-9a-fA-F]{24}$/.test(clientId)) throw new AppError('Invalid clientId format', 400);
@@ -68,7 +69,8 @@ export class JourneyController {
 
     async triggerRun(req, res, next) {
         try {
-            const { clientId } = await this.resolveClientId(req);
+            const { clientId, isSuperAdmin } = await this.resolveClientId(req);
+            this.canManage(req, isSuperAdmin);
             const result = await this.journeyService.runJourney(req.params.id, clientId);
             res.json(ResponseFormatter.success(result, result.success ? 'Journey completed successfully' : 'Journey failed'));
         } catch (err) { next(err); }

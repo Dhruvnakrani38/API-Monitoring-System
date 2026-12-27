@@ -170,6 +170,7 @@ export function JourneysPage({ currentUser }) {
     const [clientId, setClientId] = useState(currentUser?.clientId || '');
     const [showCreate, setShowCreate] = useState(false);
     const [name, setName] = useState('');
+    const [intervalSeconds, setIntervalSeconds] = useState(300);
     const [steps, setSteps] = useState([emptyStep()]);
     const [expandedId, setExpandedId] = useState(null);
     const queryClient = useQueryClient();
@@ -179,6 +180,7 @@ export function JourneysPage({ currentUser }) {
 
     const journeysQuery = useQuery({
         queryKey: ['journeys', clientId || 'all'],
+        refetchInterval: 10000,
         queryFn: () => journeysApi.getJourneys(clientId || undefined),
     });
     const journeys = journeysQuery.data?.data ?? [];
@@ -201,15 +203,16 @@ export function JourneysPage({ currentUser }) {
                     expectedStatus: Number(s.expectedStatus),
                     headers,
                     body: body || undefined,
-                    extractVars: s.extractVars,
+                    extractVariables: s.extractVars,
                     assertions: s.assertions,
                 };
             });
-            return journeysApi.createJourney({ name, steps: builtSteps, clientId: clientId || undefined });
+            return journeysApi.createJourney({ name, intervalSeconds: Number(intervalSeconds), steps: builtSteps, clientId: clientId || undefined });
         },
         onSuccess: () => {
             setShowCreate(false);
             setName('');
+            setIntervalSeconds(300);
             setSteps([emptyStep()]);
             queryClient.invalidateQueries({ queryKey: ['journeys'] });
         },
@@ -271,6 +274,11 @@ export function JourneysPage({ currentUser }) {
                             <input value={name} onChange={e => setName(e.target.value)} placeholder="e.g. Full Checkout Flow" className={styles.input} />
                         </div>
 
+                        <div className={styles.formGroup}>
+                            <label htmlFor="journey-interval">Run every (seconds, 30 to 86400)</label>
+                            <input id="journey-interval" type="number" min={30} max={86400} value={intervalSeconds}
+                                onChange={e => setIntervalSeconds(e.target.value)} className={styles.input} />
+                        </div>
                         <div className={styles.stepsContainer}>
                             {steps.map((step, i) => (
                                 <div key={i} className={styles.stepWrapper}>
@@ -288,7 +296,8 @@ export function JourneysPage({ currentUser }) {
                             <button
                                 type="button"
                                 className={styles.submitBtn}
-                                disabled={createMutation.isPending || !name.trim() || steps.length === 0}
+                                disabled={createMutation.isPending || !name.trim() || steps.length === 0 ||
+                                    !Number.isInteger(Number(intervalSeconds)) || intervalSeconds < 30 || intervalSeconds > 86400}
                                 onClick={() => createMutation.mutate()}
                             >
                                 {createMutation.isPending
@@ -320,7 +329,7 @@ export function JourneysPage({ currentUser }) {
                                 <div>
                                     <h3 className={styles.journeyName}>{journey.name}</h3>
                                     <p className={styles.journeyInfo}>
-                                        {journey.step_count ?? 0} steps
+                                        {journey.step_count ?? 0} steps · {journey.enabled ? `Every ${journey.interval_seconds}s` : 'Paused'}
                                         {journey.last_run_at && ` · Last run ${new Date(journey.last_run_at).toLocaleString()}`}
                                     </p>
                                 </div>

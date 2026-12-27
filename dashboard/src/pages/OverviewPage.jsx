@@ -28,27 +28,30 @@ export function OverviewPage({ currentUser }) {
     }, [isSuperAdmin]);
 
     const { data, isPending, error, refetch } = useDashboardQuery({ clientId: selectedClientId || undefined });
+    const useOverviewRange = !detailStartDate && !detailEndDate;
+    const invalidRange = Boolean(detailStartDate && detailEndDate && detailStartDate > detailEndDate);
+    const detailRange = useOverviewRange ? selectedEndpoint?.timeRange : null;
     const detailQuery = useQuery({
-        queryKey: ['endpointDetails', selectedClientId, selectedEndpoint?.serviceName, selectedEndpoint?.endpoint, selectedEndpoint?.method, detailStartDate, detailEndDate],
+        queryKey: ['endpointDetails', selectedClientId, selectedEndpoint?.serviceName, selectedEndpoint?.endpoint, selectedEndpoint?.method, detailStartDate, detailEndDate, detailRange],
         queryFn: () => analyticsApi.getEndpointDetails({
             clientId: selectedClientId || undefined,
             serviceName: selectedEndpoint.serviceName,
             endpoint: selectedEndpoint.endpoint,
             method: selectedEndpoint.method,
-            startTime: detailStartDate ? new Date(`${detailStartDate}T00:00:00`).toISOString() : undefined,
-            endTime: detailEndDate ? new Date(`${detailEndDate}T23:59:59.999`).toISOString() : undefined,
+            startTime: detailStartDate ? new Date(`${detailStartDate}T00:00:00`).toISOString() : detailRange?.start,
+            endTime: detailEndDate ? new Date(`${detailEndDate}T23:59:59.999`).toISOString() : detailRange?.end,
         }),
-        enabled: Boolean(selectedEndpoint && (!isSuperAdmin || selectedClientId)),
+        enabled: Boolean(!invalidRange && selectedEndpoint && (!isSuperAdmin || selectedClientId)),
     });
 
     const stats = data?.data?.stats ?? null;
-    const topEndpoints = data?.data?.topEndpoints ?? [];
+    const topEndpoints = data?.data?.topEndpoints;
 
     // Summary counts ko status chart ke labels aur values mein badlo.
     const statusData = useMemo(() => {
         if (!stats) return null;
         return {
-            labels: ['Success (2xx)', 'Errors (4xx/5xx)'],
+            labels: ['Success (below 400)', 'Errors (4xx/5xx)'],
             values: [stats.successHits, stats.errorHits],
         };
     }, [stats]);
@@ -56,7 +59,7 @@ export function OverviewPage({ currentUser }) {
     if (isPending || error || !data) {
         return (
             <PageStatus
-                isLoading={isPending || !data}
+                isLoading={isPending || (!error && !data)}
                 error={error}
                 onRetry={refetch}
                 loadingText="Loading dashboard..."
@@ -89,50 +92,20 @@ export function OverviewPage({ currentUser }) {
 
             <StatsGrid stats={stats} />
 
-            {stats && (
-                <div className={styles.slaBanner}>
-                    <div className={styles.slaItem}>
-                        <span className={styles.slaLabel}>Uptime SLA Compliance</span>
-                        <div className={styles.slaValueRow}>
-                            <span className={styles.slaValue}>{(stats.sla?.uptimePercentage ?? (100 - stats.errorRate)).toFixed(2)}%</span>
-                            <span className={`${styles.slaBadge} ${stats.sla?.isUptimeCompliant !== false ? styles.badgeSuccess : styles.badgeDanger}`}>
-                                {stats.sla?.isUptimeCompliant !== false ? `Meeting ${stats.sla?.targetUptime ?? 99.9}% Target` : 'SLA Breached'}
-                            </span>
-                        </div>
-                    </div>
-                    <div className={styles.slaDivider} />
-                    <div className={styles.slaItem}>
-                        <span className={styles.slaLabel}>Latency SLA (≤ 500ms)</span>
-                        <div className={styles.slaValueRow}>
-                            <span className={styles.slaValue}>{(stats.sla?.latencyCompliancePercentage ?? 100).toFixed(1)}%</span>
-                            <span className={`${styles.slaBadge} ${stats.sla?.isLatencyCompliant !== false ? styles.badgeSuccess : styles.badgeDanger}`}>
-                                {stats.sla?.isLatencyCompliant !== false ? 'Compliant' : 'High Latency'}
-                            </span>
-                        </div>
-                    </div>
-                    <div className={styles.slaDivider} />
-                    <div className={styles.slaItem}>
-                        <span className={styles.slaLabel}>Latency Percentiles</span>
-                        <div className={styles.percentilesRow}>
-                            <span title="Median response time">P50: <b>{(stats.percentiles?.p50 ?? stats.avgLatency).toFixed(1)}ms</b></span>
-                            <span title="90% of requests faster than">P90: <b>{(stats.percentiles?.p90 ?? stats.avgLatency).toFixed(1)}ms</b></span>
-                            <span title="95% of requests faster than">P95: <b>{(stats.percentiles?.p95 ?? stats.avgLatency).toFixed(1)}ms</b></span>
-                            <span title="Worst 1% of requests">P99: <b>{(stats.percentiles?.p99 ?? stats.avgLatency).toFixed(1)}ms</b></span>
-                        </div>
-                    </div>
-                </div>
-            )}
-
-            <div className={styles.gridTwoCols}>
+            {stats?.totalHits > 0 && <div className={styles.gridTwoCols}>
                 <ApiHitsChart stats={stats} />
                 <StatusDistributionChart data={statusData} />
-            </div>
+            </div>}
 
-            <TopEndpoints
+            {topEndpoints ? <TopEndpoints
                 endpoints={topEndpoints}
-                onSelectEndpoint={setSelectedEndpoint}
+                onSelectEndpoint={endpoint => {
+                    setDetailStartDate('');
+                    setDetailEndDate('');
+                    setSelectedEndpoint({ ...endpoint, timeRange: data.data.timeRange });
+                }}
                 canOpenDetails={!isSuperAdmin || Boolean(selectedClientId)}
-            />
+            /> : <p role="status">Endpoint rankings are unavailable.</p>}
 
             {selectedEndpoint && (
                 <div className={styles.detailOverlay} role="presentation" onClick={() => setSelectedEndpoint(null)}>
@@ -147,48 +120,57 @@ export function OverviewPage({ currentUser }) {
                                 <X aria-hidden="true" />
                             </button>
                         </div>
-                        {detailQuery.isPending && <p className={styles.detailStatus}>Loading endpoint details…</p>}
-                        {detailQuery.isError && <p className={styles.detailError}>Unable to load endpoint details.</p>}
-                        {detailQuery.data?.data && (
-                            <div className={styles.detailBody}>
-                                <div className={styles.detailFilters}>
-                                    <label>From<input type="date" value={detailStartDate} onChange={(event) => setDetailStartDate(event.target.value)} /></label>
-                                    <label>To<input type="date" value={detailEndDate} onChange={(event) => setDetailEndDate(event.target.value)} /></label>
-                                </div>
-                                <div className={styles.detailMetrics}>
-                                    <div><strong>{detailQuery.data.data.summary.totalRequests.toLocaleString()}</strong><span>Total requests</span></div>
-                                    <div><strong>{detailQuery.data.data.summary.successfulRequests.toLocaleString()}</strong><span>Successful</span></div>
-                                    <div><strong>{detailQuery.data.data.summary.failedRequests.toLocaleString()}</strong><span>Failed</span></div>
-                                    <div><strong>{detailQuery.data.data.summary.failureRate}%</strong><span>Failure rate</span></div>
-                                </div>
-                                <div className={styles.detailSection}>
-                                    <h4>Latency & Percentiles</h4>
-                                    <div className={styles.latencyStats}>
-                                        <span><Clock3 /> Avg <b>{detailQuery.data.data.summary.averageLatency} ms</b></span>
-                                        <span>Min <b>{detailQuery.data.data.summary.minimumLatency} ms</b></span>
-                                        <span>Max <b>{detailQuery.data.data.summary.maximumLatency} ms</b></span>
-                                        {detailQuery.data.data.summary.percentiles && (
-                                            <>
-                                                <span>P50 <b>{detailQuery.data.data.summary.percentiles.p50} ms</b></span>
-                                                <span>P90 <b>{detailQuery.data.data.summary.percentiles.p90} ms</b></span>
-                                                <span>P95 <b>{detailQuery.data.data.summary.percentiles.p95} ms</b></span>
-                                                <span>P99 <b>{detailQuery.data.data.summary.percentiles.p99} ms</b></span>
-                                            </>
-                                        )}
-                                    </div>
-                                </div>
-                                <div className={styles.detailSection}>
-                                    <h4>HTTP status breakdown</h4>
-                                    <div className={styles.statusList}>
-                                        {detailQuery.data.data.statusBreakdown.map((status) => <div key={status.statusCode}><span className={status.statusCode >= 400 ? styles.statusFailure : styles.statusSuccess}>{status.statusCode}</span><b>{status.count.toLocaleString()}</b></div>)}
-                                    </div>
-                                </div>
-                                <div className={styles.detailSection}>
-                                    <h4><AlertCircle /> Recent failures</h4>
-                                    {detailQuery.data.data.recentFailures.length === 0 ? <p className={styles.detailStatus}><CheckCircle2 /> No failed requests in this range.</p> : <div className={styles.failureList}>{detailQuery.data.data.recentFailures.map((failure, index) => <div key={`${failure.timestamp}-${index}`}><span className={styles.statusFailure}>{failure.statusCode}</span><span>{failure.method}</span><time>{new Date(failure.timestamp).toLocaleString()}</time><b>{failure.latencyMs} ms</b></div>)}</div>}
-                                </div>
+                        <div className={styles.detailBody}>
+                            {detailRange && <p className={styles.detailStatus}>Overview range from {new Date(detailRange.start).toLocaleString()} to {new Date(detailRange.end).toLocaleString()}</p>}
+                            <div className={styles.detailFilters}>
+                                <label>From<input type="date" value={detailStartDate} onChange={(event) => setDetailStartDate(event.target.value)} /></label>
+                                <label>To<input type="date" value={detailEndDate} onChange={(event) => setDetailEndDate(event.target.value)} /></label>
                             </div>
-                        )}
+                            {detailQuery.data?.data?.summary.sla?.status === 'outside_retention' &&
+                                <p role="status">Raw request history is limited to 30 days. This range may be incomplete.</p>}
+                            {invalidRange && <p role="alert">The start date must be on or before the end date.</p>}
+                            {!invalidRange && detailQuery.isPending && <p className={styles.detailStatus}>Loading endpoint details…</p>}
+                            {detailQuery.isError && <p className={styles.detailError}>Unable to load endpoint details.</p>}
+                            {!invalidRange && detailQuery.data?.data && (
+                                detailQuery.data.data.summary.totalRequests === 0 ? (
+                                    <p role="status">No requests in this range.</p>
+                                ) : <>
+                                    <div className={styles.detailMetrics}>
+                                        <div><strong>{detailQuery.data.data.summary.totalRequests.toLocaleString()}</strong><span>Total requests</span></div>
+                                        <div><strong>{detailQuery.data.data.summary.successfulRequests.toLocaleString()}</strong><span>Successful</span></div>
+                                        <div><strong>{detailQuery.data.data.summary.failedRequests.toLocaleString()}</strong><span>Failed</span></div>
+                                        <div><strong>{detailQuery.data.data.summary.failureRate}%</strong><span>Failure rate</span></div>
+                                    </div>
+                                    <div className={styles.detailSection}>
+                                        <h4>Latency & Percentiles</h4>
+                                        <div className={styles.latencyStats}>
+                                            <span><Clock3 /> Avg <b>{detailQuery.data.data.summary.averageLatency} ms</b></span>
+                                            <span>Min <b>{detailQuery.data.data.summary.minimumLatency} ms</b></span>
+                                            <span>Max <b>{detailQuery.data.data.summary.maximumLatency} ms</b></span>
+                                            {!detailQuery.data.data.summary.percentiles && <span>Percentiles unavailable</span>}
+                                            {detailQuery.data.data.summary.percentiles && (
+                                                <>
+                                                    <span>P50 <b>{detailQuery.data.data.summary.percentiles.p50} ms</b></span>
+                                                    <span>P90 <b>{detailQuery.data.data.summary.percentiles.p90} ms</b></span>
+                                                    <span>P95 <b>{detailQuery.data.data.summary.percentiles.p95} ms</b></span>
+                                                    <span>P99 <b>{detailQuery.data.data.summary.percentiles.p99} ms</b></span>
+                                                </>
+                                            )}
+                                        </div>
+                                    </div>
+                                    <div className={styles.detailSection}>
+                                        <h4>HTTP status breakdown</h4>
+                                        <div className={styles.statusList}>
+                                            {detailQuery.data.data.statusBreakdown.map((status) => <div key={status.statusCode}><span className={status.statusCode >= 400 ? styles.statusFailure : styles.statusSuccess}>{status.statusCode}</span><b>{status.count.toLocaleString()}</b></div>)}
+                                        </div>
+                                    </div>
+                                    <div className={styles.detailSection}>
+                                        <h4><AlertCircle /> Recent failures</h4>
+                                        {detailQuery.data.data.recentFailures.length === 0 ? <p className={styles.detailStatus}><CheckCircle2 /> No failed requests in this range.</p> : <div className={styles.failureList}>{detailQuery.data.data.recentFailures.map((failure, index) => <div key={`${failure.timestamp}-${index}`}><span className={styles.statusFailure}>{failure.statusCode}</span><span>{failure.method}</span><time>{new Date(failure.timestamp).toLocaleString()}</time><b>{failure.latencyMs} ms</b></div>)}</div>}
+                                    </div>
+                                </>
+                            )}
+                        </div>
                     </aside>
                 </div>
             )}

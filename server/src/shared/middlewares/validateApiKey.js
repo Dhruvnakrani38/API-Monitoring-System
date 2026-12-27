@@ -27,7 +27,6 @@ const validateApiKey = async (req, res, next) => {
             logger.warn('Invalid API key attempted', {
                 path: req.path,
                 ip: req.ip,
-                apiKey: apiKey.substring(0, 8) + '...', // Log partial key for security
             });
             return res
                 .status(403)

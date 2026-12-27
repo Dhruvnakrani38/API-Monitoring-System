@@ -6,30 +6,33 @@ const compare = (value, operator, threshold) => ({
 }[operator]);
 
 export class AlertEvaluator {
-    constructor({ alertRepository, metricsRepository, notificationDispatcher, logger }) {
+    constructor({ alertRepository, apiHitRepository, logger }) {
         this.alertRepository = alertRepository;
-        this.metricsRepository = metricsRepository;
-        this.notificationDispatcher = notificationDispatcher;
+        this.apiHitRepository = apiHitRepository;
         this.logger = logger;
     }
 
     async evaluateAll() {
+        let success = true;
         try {
             const rules = await this.alertRepository.listEnabledRules();
             for (const rule of rules) {
                 try {
                     await this.evaluateRule(rule);
                 } catch (err) {
+                    success = false;
                     this.logger?.error?.(`Failed to evaluate alert rule ${rule.id}:`, err);
                 }
             }
         } catch (err) {
+            success = false;
             this.logger?.error?.('Failed to fetch enabled alert rules:', err);
         }
+        return success;
     }
 
     async evaluateRule(rule) {
-        const metric = await this.metricsRepository.getAlertWindowMetric(rule);
+        const metric = await this.apiHitRepository.getAlertWindowMetric(rule);
         const total = Number(metric.total_hits) || 0;
         const errors = Number(metric.error_hits) || 0;
         const value = rule.metric === 'error_rate'
@@ -43,26 +46,13 @@ export class AlertEvaluator {
         const openIncident = await this.alertRepository.findOpenIncident(rule.id);
         const message = `${rule.name}: ${rule.metric} is ${value.toFixed(2)} (threshold ${rule.operator} ${rule.threshold})`;
 
+        // PostgreSQL records the notification in the same transaction as the transition.
         if (breached && !openIncident) {
-            const incident = await this.alertRepository.openIncident(rule, value, message);
-            if (this.notificationDispatcher) {
-                try {
-                    await this.notificationDispatcher.dispatchAlert({ rule, incident, status: 'triggered' });
-                } catch (dispatchErr) {
-                    this.logger?.warn?.('Failed to dispatch alert notification:', dispatchErr);
-                }
-            }
-        } else if (breached && openIncident) {
+            await this.alertRepository.openIncident(rule, value, message);
+        } else if (breached) {
             await this.alertRepository.touchIncident(openIncident.id, value, message);
-        } else if (!breached && openIncident) {
-            const resolvedIncident = await this.alertRepository.resolveIncident(openIncident.id);
-            if (this.notificationDispatcher) {
-                try {
-                    await this.notificationDispatcher.dispatchAlert({ rule, incident: resolvedIncident || openIncident, status: 'resolved' });
-                } catch (dispatchErr) {
-                    this.logger?.warn?.('Failed to dispatch resolved notification:', dispatchErr);
-                }
-            }
+        } else if (openIncident) {
+            await this.alertRepository.resolveIncident(openIncident.id);
         }
     }
 }

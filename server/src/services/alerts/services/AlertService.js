@@ -1,3 +1,4 @@
+import { authorizeTarget } from '../../../shared/utils/outboundPolicy.js';
 const METRICS = new Set(['error_rate', 'error_count', 'avg_latency', 'no_data']);
 const OPERATORS = new Set(['>', '>=', '<', '<=']);
 const SEVERITIES = new Set(['info', 'warning', 'critical']);
@@ -29,6 +30,9 @@ export class AlertService {
         if (rule.threshold !== undefined && !Number.isFinite(rule.threshold)) throw new Error('Alert threshold must be numeric');
         if (rule.windowMinutes !== undefined && (!Number.isInteger(rule.windowMinutes) || rule.windowMinutes < 1 || rule.windowMinutes > 1440)) throw new Error('Alert window must be between 1 and 1440 minutes');
         if (rule.severity !== undefined && !SEVERITIES.has(rule.severity)) throw new Error('Unsupported alert severity');
+        for (const target of [rule.slackWebhookUrl, rule.discordWebhookUrl, rule.webhookUrl]) {
+            if (target) authorizeTarget(target, 'POST', true);
+        }
         return rule;
     }
 

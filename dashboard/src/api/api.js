@@ -110,17 +110,6 @@ export const analyticsApi = {
 
         payload.data = payload.data || {};
 
-        payload.data.stats = payload.data.stats ?? {
-            totalHits: 0,
-            avgLatency: 0,
-            errorRate: 0,
-            errorHits: 0,
-            successHits: 0,
-            uniqueServices: 0,
-            uniqueEndpoints: 0,
-        };
-
-        payload.data.topEndpoints = payload.data.topEndpoints ?? [];
         payload.data.recentActivity = payload.data.recentActitivy ?? payload.data.recentActivity ?? [];
 
         return payload;
