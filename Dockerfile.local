@@ -2,7 +2,7 @@ FROM node:22-alpine
 WORKDIR /demo
 COPY demo/code_architecture/package*.json ./
 RUN npm ci --omit=dev --no-audit --no-fund
-COPY demo/code_architecture/server.js demo/code_architecture/monitoring.js ./
+COPY demo/code_architecture/server.js demo/code_architecture/monitoring.js demo/code_architecture/tracing.js demo/code_architecture/checkout.js ./
 WORKDIR /app
 COPY server/package*.json ./
 RUN npm ci --omit=dev --no-audit --no-fund

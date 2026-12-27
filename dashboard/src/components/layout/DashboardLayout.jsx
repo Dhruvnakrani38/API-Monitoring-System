@@ -25,6 +25,7 @@ export function DashboardLayout({ children, onLogout, currentUser }) {
     const handleRefresh = () => {
         queryClient.invalidateQueries({ queryKey: QUERY_KEYS.DASHBOARD });
         queryClient.invalidateQueries({ queryKey: QUERY_KEYS.ERRORS });
+        queryClient.invalidateQueries({ queryKey: ['apm'] });
     };
 
     const themeClass = currentTheme === 'purple' ? styles.themePurple : styles.themeLight;

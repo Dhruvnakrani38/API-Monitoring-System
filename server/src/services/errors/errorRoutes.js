@@ -1,9 +1,8 @@
 import express from 'express';
-import authenticate from '../../shared/middlewares/authenticate.js';
+import { analyticsScope, validId } from '../../shared/middlewares/analyticsScope.js';
 import AppError from '../../shared/utils/AppError.js';
 import ResponseFormatter from '../../shared/utils/responseFormatter.js';
 import User from '../../shared/models/User.js';
-import Client from '../../shared/models/Client.js';
 import ApiHit from '../../shared/models/ApiHits.js';
 import ErrorIssue from './ErrorIssue.js';
 import { ErrorRepository } from './ErrorRepository.js';
@@ -11,26 +10,7 @@ import { ErrorRepository } from './ErrorRepository.js';
 const repo = new ErrorRepository(ApiHit, ErrorIssue);
 const router = express.Router();
 const member = { isActive: true, isApproved: true, 'permissions.canViewAnalytics': true };
-const validId = id => typeof id === 'string' && /^[a-f0-9]{24}$/i.test(id);
-
-router.use(authenticate);
-router.use(async (req, res, next) => {
-    try {
-        const user = await User.findOne({ _id: req.user.userId, isActive: true, isApproved: true },
-            'role clientId permissions.canViewAnalytics').lean();
-        if (!user || (user.role !== 'super_admin' && !user.permissions?.canViewAnalytics)) {
-            throw new AppError('Analytics access required', 403);
-        }
-        const scope = user.role === 'super_admin' ? req.query.clientId : user.clientId?.toString();
-        if (!validId(scope)) throw new AppError('Select an active client', 400);
-        if (req.query.clientId && req.query.clientId !== scope) throw new AppError('Invalid client scope', 403);
-        const client = await Client.exists({ _id: scope, isActive: true });
-        if (!client) throw new AppError('Client unavailable', 403);
-        req.scope = { clientId: client._id, userId: user._id, canManage: ['client_admin','super_admin'].includes(user.role) };
-        res.set('Cache-Control', 'private, no-store');
-        next();
-    } catch (error) { next(error); }
-});
+router.use(analyticsScope);
 
 function handle(action) {
     return async (req, res, next) => {

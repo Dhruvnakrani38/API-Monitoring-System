@@ -21,6 +21,10 @@ Open [the dashboard](http://127.0.0.1:5173/). Sign in as **localadmin** with the
 
 The local dashboard build uses the loopback API. Containers address each other by Compose name. Checks can target `http://demo:3002` and `http://api:5000`. Webhooks can target `http://inbox:5070`. The inbox accepts the paths `/slack`, `/discord` and `/webhook`. Do not put external credentials or customer data in this stack.
 
+## Distributed tracing and APM
+
+Open [APM](http://127.0.0.1:5173/apm). Run `node --env-file=.env.pwlocal scripts/verify-local.mjs --apm` to exercise the local checkout and inventory services. The [APM guide](APM.md) covers the six implementation stages, test coverage and overhead results.
+
 ## Error tracking
 
 Open [Errors](http://127.0.0.1:5173/errors) and run `node --env-file=.env.pwlocal scripts/verify-local.mjs --errors` to generate and verify two simulated failures. See the [debugging guide](ERROR_TRACKING.md) for setup, filtering and retention.

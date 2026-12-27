@@ -14,6 +14,8 @@ const apiHitSchema = new mongoose.Schema(
         },
         // Only new, unprojected records have this field. Legacy hits stay untouched.
         metricsPendingSince: Date,
+        traceId: String,
+        spanId: String,
         correlationId: String,
         release: String,
         version: String,
@@ -86,6 +88,7 @@ apiHitSchema.index({ metricsPendingSince: 1 }, { sparse: true });
 
 apiHitSchema.index({ clientId: 1, 'diagnostic.groupId': 1, timestamp: -1 },
     { partialFilterExpression: { 'diagnostic.groupId': { $exists: true } } });
+apiHitSchema.index({ clientId: 1, traceId: 1 }, { partialFilterExpression: { traceId: { $exists: true } } });
 apiHitSchema.index({ clientId: 1, correlationId: 1, timestamp: -1 });
 
 // Create compound indexes for common queries

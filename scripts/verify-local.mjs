@@ -36,6 +36,63 @@ assert.ok(ready.ready && ready.checks.rabbitMQ.consumers >= 2);
 assert.match(await (await fetch('http://127.0.0.1:5173/')).text(), /id="root"/);
 token = (await request('auth/login', { username: 'localadmin', password })).token;
 assert.ok(token);
+if (process.argv.includes('--apm')) {
+    const id = 'checkout-' + randomUUID();
+    const checkout = demo.replace('endpoint-1','checkout');
+    const resp = await fetch(checkout + '?fail=1', {headers:{'x-request-id':id},signal:AbortSignal.timeout(15000)});
+    assert.equal(resp.status,500);
+    const traceId = resp.headers.get('x-trace-id');
+    await resp.text();
+    assert.match(traceId || '',/^[a-f0-9]{32}$/);
+    console.log('Local trace http://127.0.0.1:5173/apm?trace=' + traceId);
+    let trace;
+    await until(async()=>{
+        const result = await request('apm/traces?id='+traceId);
+        if (result.items.length!==1) return false;
+        trace=await request('apm/traces/'+traceId);
+        return trace.spans.some(s=>s.service==='demo-inventory') &&
+            trace.spans.some(s=>s.type==='consume') && trace.errors.length>0;
+    });
+    const {spans,errors}=trace;
+    const byId = new Map(spans.map(s=>[s.spanId,s]));
+    assert.equal(byId.size,spans.length);
+    console.log('Recorded spans',spans.length,[...new Set(spans.map(s=>s.type))].join(', '));
+    const root=spans.find(s=>!s.parentId);
+    assert.equal(root.name,'/api/demo/checkout');
+    assert.ok(root.failed);
+    assert.ok(errors.some(e=>e.spanId===root.spanId && e.correlationId===id && e.diagnostic.name==='CheckoutError'));
+    assert.ok(spans.every(s=>s.traceId===traceId && (!s.parentId || byId.has(s.parentId))));
+    assert.equal(byId.get(spans.find(s=>s.service==='demo-inventory').parentId).type,'http');
+    const consumer=spans.find(s=>s.type==='consume');
+    assert.equal(byId.get(consumer.parentId).type,'publish');
+    assert.ok(consumer.queueMs>=0);
+    assert.ok(spans.some(s=>s.type==='mongo'));
+    assert.ok(spans.some(s=>s.type==='postgres' && s.duration>=200));
+    assert.ok(spans.some(s=>s.retry===1));
+    assert.doesNotMatch(JSON.stringify(trace),/pg_sleep|demo-shopper|pw_demo|amqp:|mongodb:|postgres:/);
+    const groups=await request('errors?correlationId='+id);
+    assert.ok(groups.items.some(g=>g.latest.traceId===traceId));
+    let view;
+    await until(async()=>{
+        view=await request('apm/overview?service=demo-api');
+        return view.runtime.some(r=>r.latest.active!=null);
+    });
+    assert.ok(view.databases.some(d=>d.repeated>0));
+    assert.ok(view.dependencies.some(d=>d.target==='demo-inventory'));
+    assert.ok(view.releases.some(r=>r.release==='local-demo'));
+    assert.ok(view.runtime.some(r=>r.latest.heap>0 && r.latest.cpu>=0));
+    const ok=await fetch(checkout,{signal:AbortSignal.timeout(12000)});
+    assert.equal(ok.status,200);
+    const okId=(await ok.json()).traceId;
+    assert.match(okId,/^[a-f0-9]{32}$/);
+    await until(async()=>{
+        const okResult=await request('apm/traces?id='+okId+'&status=ok');
+        return okResult.items[0]?.failed_spans===1 && okResult.items[0]?.root.status===200;
+    });
+    console.log('Verified successful checkout with a handled retry.');
+    console.log('Verified error links, parent spans, SQL, N+1, Mongo, retries, queue delay, service map, release and runtime.');
+    process.exit(0);
+}
 if (process.argv.includes('--errors')) {
     const id = 'demo-' + randomUUID();
     const failure = demo.replace('endpoint-1', 'diagnostic-error');

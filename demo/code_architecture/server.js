@@ -1,4 +1,8 @@
 require('dotenv').config();
+const tracing = process.env.PULSEWATCH_TRACING === '1' && process.env.PULSEWATCH_API_KEY &&
+    process.env.MONITORING_ENABLED !== 'false' ? require('./tracing').start({
+        express:true, runtimeInterval:process.env.PW_LOCAL_ONLY==='1' ? 10000 : 30000
+    }) : null;
 const express = require('express');
 const cors = require('cors');
 const monitoringMiddleware = require('./monitoring');
@@ -7,6 +11,7 @@ const app = express();
 const PORT = process.env.PORT || 3002;
 
 // Middleware
+if (tracing) app.use(tracing.middleware);
 app.use(cors());
 app.use(express.json());
 
@@ -218,6 +223,10 @@ if (process.env.PW_LOCAL_ONLY === '1') {
     });
 }
 
+if (tracing && process.env.PW_LOCAL_ONLY === '1' && process.env.DEMO_QUEUE_URL) {
+    require('./checkout')(app,tracing);
+}
+
 // 404 handler
 app.use((req, res) => {
     res.status(404).json({
@@ -238,8 +247,20 @@ app.use((err, req, res, next) => {
     });
 });
 
-app.listen(PORT, () => {
+const listener = app.listen(PORT, () => {
     console.log(`Demo API running on port ${PORT}`);
     console.log(`PulseWatch monitoring: ${process.env.PULSEWATCH_API_KEY || process.env.MONITORING_API_KEY ? 'ENABLED' : 'DISABLED'}`);
     console.log(`Demo endpoints: ${demoEndpoints.map((endpoint) => `http://localhost:${PORT}${endpoint}`).join(', ')}`);
 });
+if (tracing) {
+    const stop = () => {
+        const timeout=setTimeout(()=>process.exit(1),8000);
+        timeout.unref();
+        listener.close(async()=>{
+            await tracing.shutdown();
+            process.exit(0);
+        });
+    };
+    process.once('SIGTERM',stop);
+    process.once('SIGINT',stop);
+}

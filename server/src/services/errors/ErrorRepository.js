@@ -19,7 +19,7 @@ function criteria(clientId, filters, now) {
 }
 
 const sample = {
-    eventId: '$eventId', timestamp: '$timestamp', serviceName: '$serviceName', method: '$method',
+    traceId: '$traceId', spanId: '$spanId', eventId: '$eventId', timestamp: '$timestamp', serviceName: '$serviceName', method: '$method',
     route: '$diagnostic.route', name: '$diagnostic.name', message: '$diagnostic.message', code: '$diagnostic.code',
     statusCode: '$statusCode', category: '$diagnostic.category', database: '$diagnostic.database',
     reason: '$diagnostic.reason', release: '$release', version: '$version', correlationId: '$correlationId',

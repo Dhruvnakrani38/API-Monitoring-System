@@ -48,6 +48,15 @@ export class AlertRepository {
                 last_seen_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
             );
             CREATE INDEX IF NOT EXISTS idx_alert_incidents_client_status ON alert_incidents(client_id, status, last_seen_at DESC);
+            DO $migration$
+            BEGIN
+                IF NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conrelid='alert_rules'::regclass
+                    AND conname='alert_rules_metric_check' AND pg_get_constraintdef(oid) LIKE '%apm_regression%') THEN
+                    ALTER TABLE alert_rules DROP CONSTRAINT IF EXISTS alert_rules_metric_check;
+                    ALTER TABLE alert_rules ADD CONSTRAINT alert_rules_metric_check
+                        CHECK (metric IN ('error_rate','error_count','avg_latency','no_data','apm_regression'));
+                END IF;
+            END $migration$;
             ${incidentMigration}
             ${outboxMigration}
         `);

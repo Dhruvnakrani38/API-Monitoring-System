@@ -5,4 +5,6 @@
 !demo/code_architecture/package*.json
 !demo/code_architecture/server.js
 !demo/code_architecture/monitoring.js
+!demo/code_architecture/tracing.js
+!demo/code_architecture/checkout.js
 !dashboard/dist/**

@@ -39,7 +39,7 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         cleanup.push(() => broker.close());
         const admin = await broker.createChannel();
         cleanup.push(async () => {
-            for (const suffix of ['.retry', '.dlq', '']) await admin.deleteQueue(name + suffix);
+            for (const suffix of ['.apm.retry', '.apm.dlq', '.apm', '.retry', '.dlq', '']) await admin.deleteQueue(name + suffix);
         });
         const server = createServer().listen(0, '127.0.0.1');
         await once(server, 'listening');
@@ -95,7 +95,7 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
             const response = await fetch(origin + '/api/' + path, {
                 method: body ? 'POST' : 'GET', body: JSON.stringify(body),
                 headers: { 'content-type': 'application/json', ...(token && { authorization: 'Bearer ' + token }),
-                    ...(path === 'hit' && { 'x-api-key': key }) },
+                    ...(['hit','apm/collect'].includes(path) && { 'x-api-key': key }) },
             });
             const json = await response.json();
             assert.equal(response.ok, true, path + ': ' + json.message);
@@ -104,7 +104,8 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         token = (await request('auth/login', { username, password })).token;
         assert.equal((await request('analytics/dashboard')).stats.sla.status, 'no_data');
         assert.equal((await request('synthetics/trigger-all', {})).status, 'skipped');
-        const result = await request('hit', { method: 'GET', endpoint: '/test', serviceName: 'probe', statusCode: 500, latencyMs: 0 });
+        const traceId = '1'.repeat(32), spanId = 'a'.repeat(16);
+        const result = await request('hit', { traceId, spanId, method: 'GET', endpoint: '/test', serviceName: 'probe', statusCode: 500, latencyMs: 0 });
         assert.equal(result.status, 'queued');
         await until(async () => (await sql.query('SELECT total_hits FROM endpoint_metrics')).rows[0]?.total_hits === 1);
         const view = await request('analytics/dashboard');
@@ -130,10 +131,37 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
 
         await request('alerts/rules', { name: 'private', metric: 'error_count', operator: '>', threshold: 10, windowMinutes: 5 });
         assert.equal((await fetch(origin + '/api/errors')).status, 401);
+        assert.equal((await fetch(origin + '/api/apm/traces')).status, 401);
+        // A second worker must be able to declare the existing durable queues with identical arguments.
+        await admin.assertQueue(name + '.apm', { durable:true, maxLength:10000, overflow:'reject-publish' });
+        await admin.assertQueue(name + '.apm.retry', { durable:true, maxLength:10000, overflow:'reject-publish',
+            messageTtl:5000, deadLetterExchange:'', deadLetterRoutingKey:name+'.apm' });
+        const invalid = await fetch(origin + '/api/apm/collect', {
+            method:'POST', headers:{ 'x-api-key':key, 'content-type':'application/json' },
+            body:JSON.stringify({service:'probe',spans:[{traceId:'bad'}]})
+        });
+        assert.equal(invalid.status,400);
+        assert.equal((await request('apm/policy')).rejected,1);
+        const telemetry = { service:'probe', tenant:'forged', spans:[{ traceId, spanId, start:Date.now(),
+            type:'server', name:'/test?token=privateMarker', failed:true, duration:350, status:500 }] };
+        await request('apm/collect',telemetry);
+        await request('apm/collect',telemetry);
+        await until(async () => (await request('apm/policy')).duplicates === 1);
+        const traces = await request('apm/traces?status=failed');
+        assert.equal(traces.items.length,1);
+        const trace = await request('apm/traces/'+traceId);
+        assert.equal(trace.spans.length,1);
+        assert.equal(trace.errors[0].spanId,spanId);
+        assert.doesNotMatch(JSON.stringify(trace),/privateMarker|forged/);
+        const setPolicy = () => fetch(origin + '/api/apm/policy',{ method:'PATCH',
+            headers:{'content-type':'application/json',authorization:'Bearer '+token},
+            body:JSON.stringify({days:3,quota:5000,slow:80}) });
+        assert.equal((await setPolicy()).status,200);
         const { items: [group] } = await request('errors');
         assert.equal(group.latest.name, 'HTTP 500');
         assert.equal(group.occurrences, 1);
         const detail = await request('errors/' + group.groupId);
+        assert.equal(detail.samples[0].traceId,traceId);
         assert.equal(detail.samples[0].correlationId, result.eventId);
         assert.equal((await request('errors/requests/' + result.eventId)).length, 1);
         const other = new mongoose.Types.ObjectId();
@@ -161,11 +189,14 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         assert.equal((await request('errors')).items[0].status, 'resolved');
         token = (await request('auth/login', { username: 'devuser', password })).token;
         assert.equal((await request('errors')).canManage, false);
+        assert.equal((await setPolicy()).status,403);
         assert.equal((await patch({ status: 'open' })).status, 403);
         await db.collection('users').updateOne({ _id: viewer.insertedId }, { $set: { 'permissions.canViewAnalytics': false } });
         assert.equal((await fetch(origin + '/api/errors', { headers: { authorization: 'Bearer ' + token } })).status, 403);
         token = (await request('auth/login', { username: 'otheruser', password })).token;
         assert.deepEqual((await request('errors')).items, []);
+        assert.deepEqual((await request('apm/traces')).items, []);
+        assert.equal((await fetch(origin+'/api/apm/traces/'+traceId,{ headers:{authorization:'Bearer '+token} })).status,404);
         assert.deepEqual(await request('errors/requests/' + result.eventId), []);
         assert.equal((await patch({ status: 'open' })).status, 404);
         assert.equal((await fetch(origin + '/api/errors?clientId=' + clientId, {

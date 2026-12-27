@@ -1,3 +1,4 @@
+import { regression } from '../../apm/analytics.js';
 import postgres from '../../../shared/config/postgres.js';
 import logger from '../../../shared/config/logger.js';
 import clientRepository from '../../client/repository/ClientRepository.js';
@@ -13,6 +14,7 @@ const notificationDispatcher = new NotificationDispatcher();
 const alertRepository = new AlertRepository({ postgres, logger });
 const alertService = new AlertService({ repository: alertRepository, notificationDispatcher });
 const alertEvaluator = new AlertEvaluator({
+    regression: rule => regression(postgres.getPool(),rule),
     alertRepository,
     apiHitRepository: processorContainer.repositories.apiHitRepository,
     logger,

@@ -5,6 +5,7 @@ import api, { clientApi } from '../api/api';
 import { ErrorSummary, Frequency, ErrorSample } from '../components/ErrorDetails';
 import styles from '../styles/modules/pages/ErrorsPage.module.scss';
 
+const link = () => new URLSearchParams(globalThis.location?.search || '');
 const ranges = { '1h': 'Last hour', '24h': 'Last 24 hours', '7d': 'Last 7 days', '30d': 'Last 30 days' };
 const fields = { serviceName: 'Service', release: 'Release', version: 'Version', correlationId: 'Correlation ID' };
 const load = async (path, params) => (await api.get('/errors' + path, { params })).data.data;
@@ -12,7 +13,7 @@ const refresh = { refetchInterval: 15000, retry: 1 };
 
 export function ErrorsPage({ currentUser }) {
     const admin = currentUser?.role === 'super_admin';
-    const [selected, setSelected] = useState('');
+    const [selected, setSelected] = useState(link().get('clientId') || '');
     const clients = useQuery({ queryKey: ['clients'], queryFn: () => clientApi.getClients(), enabled: admin });
     const choices = clients.data?.data || [];
     const clientId = admin ? selected || choices[0]?._id : undefined;
@@ -35,9 +36,9 @@ export function ErrorsPage({ currentUser }) {
 }
 
 function Investigation({ scope, clientId }) {
-    const [filters, setFilters] = useState({ range: '24h' });
+    const [filters, setFilters] = useState(() => link().get('correlationId') ? { range:'30d', correlationId:link().get('correlationId') } : { range: '24h' });
     const [page, setPage] = useState(1);
-    const [selected, setSelected] = useState('');
+    const [selected, setSelected] = useState(link().get('group') || '');
     const queryClient = useQueryClient();
     const params = { ...filters, clientId };
     const prefix = [...QUERY_KEYS.ERRORS, scope];
@@ -62,7 +63,7 @@ function Investigation({ scope, clientId }) {
     return <>
         <form className={styles.filters} onSubmit={apply}>
             <label>Time range
-                <select name="range" defaultValue="24h">
+                <select name="range" defaultValue={filters.range}>
                     {Object.entries(ranges).map(([key, label]) => <option key={key} value={key}>{label}</option>)}
                 </select>
             </label>
@@ -73,11 +74,11 @@ function Investigation({ scope, clientId }) {
                 </select>
             </label>
             {Object.entries(fields).map(([name, label]) => <label key={name}>{label}
-                <input name={name} placeholder="Exact match" maxLength={255} />
+                <input name={name} defaultValue={filters[name] || ""} placeholder="Exact match" maxLength={255} />
             </label>)}
             <div className={styles.actions}>
                 <button type="submit">Apply filters</button>
-                <button type="reset" onClick={() => { setFilters({ range: '24h' }); setPage(1); setSelected(''); }}>Reset</button>
+                <button type="button" onClick={event => { const form = event.currentTarget.form; form.reset(); form.elements.range.value = "24h"; for (const key of Object.keys(fields)) form.elements[key].value = ""; setFilters({ range: '24h' }); setPage(1); setSelected(''); }}>Reset</button>
             </div>
         </form>
         {list.isError && <p role="alert">Could not load errors. Check your analytics access or retry.</p>}
@@ -120,7 +121,8 @@ function Occurrences({ groupId, params, prefix }) {
         queryFn: () => load('/' + groupId, params),
     });
     const samples = detail.data?.samples || [];
-    const sample = samples.find(item => item.eventId === eventId) || samples[0];
+    const sample = samples.find(item => item.eventId === eventId) ||
+        samples.find(item => item.spanId === link().get('span')) || samples[0];
     const id = sample?.correlationId;
     const linked = useQuery({
         queryKey: [...prefix, 'requests', id], enabled: Boolean(id), ...refresh,
@@ -137,6 +139,8 @@ function Occurrences({ groupId, params, prefix }) {
                 </option>)}
             </select>
         </label>
+        {sample.traceId && <a href={'/apm?' + new URLSearchParams({trace:sample.traceId,span:sample.spanId,
+            ...(params.clientId && {clientId:params.clientId})})}>Open trace waterfall</a>}
         <ErrorSample sample={sample} requests={linked.data} loading={linked.isLoading} failed={linked.isError} />
     </>;
 }

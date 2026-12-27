@@ -1,3 +1,4 @@
+import { store as traceStore, subscribe as subscribeTraces } from '../apm/pipeline.js';
 import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
 import { readiness } from './readiness.js';
@@ -62,6 +63,11 @@ class EventConsumer {
         try {
             await this._connectDatabases();
             await processorContainer.repositories.metricsRepository.ensureSchema();
+            await traceStore.init();
+            const purge = () => traceStore.purge().catch(() => this._logger.warn('APM retention sweep failed'));
+            await purge();
+            this._traceTimer = setInterval(purge, 600000);
+            this._traceTimer.unref();
             this.channel = await this._rabbitmq.connect();
             const prefetch = this._config.consumer?.prefetch || 10;
             this.channel.prefetch(prefetch); // Concurrent message prefetch limit
@@ -130,6 +136,7 @@ class EventConsumer {
         try {
             this.isRunning = false;
             this.health.subscribed = false;
+            clearInterval(this._traceTimer);
             clearInterval(this._recoveryTimer);
             if (this._alertTimer) {
                 clearInterval(this._alertTimer);
@@ -203,6 +210,7 @@ class EventConsumer {
     }
 
     async _subscribe(channel) {
+        await subscribeTraces(channel);
         // Delivery tags belong to the original channel, including after a reconnect.
         await channel.consume(this._config.rabbitmq.queue, msg => {
             if (!msg) {

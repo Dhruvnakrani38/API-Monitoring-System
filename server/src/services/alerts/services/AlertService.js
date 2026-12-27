@@ -1,5 +1,5 @@
 import { authorizeTarget } from '../../../shared/utils/outboundPolicy.js';
-const METRICS = new Set(['error_rate', 'error_count', 'avg_latency', 'no_data']);
+const METRICS = new Set(['error_rate', 'error_count', 'avg_latency', 'no_data', 'apm_regression']);
 const OPERATORS = new Set(['>', '>=', '<', '<=']);
 const SEVERITIES = new Set(['info', 'warning', 'critical']);
 

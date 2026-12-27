@@ -1,3 +1,4 @@
+import { declareTraceQueue } from '../../services/apm/pipeline.js';
 import { declareQueues } from '../../services/processor/delivery.js';
 import amqp from "amqplib"
 import config from "./index.js"
@@ -40,6 +41,7 @@ class RabbitMQConnection {
                 connection.close().catch(() => {});
             });
             await declareQueues(channel, config.rabbitmq.queue);
+            await declareTraceQueue(channel);
             this.connection = connection;
             this.channel = channel;
             logger.info('RabbitMQ connected', { queue: config.rabbitmq.queue });

@@ -4,6 +4,7 @@ import {
     Activity,
     BellRing,
     Bug,
+    Network,
     Globe2,
     LayoutDashboard,
     Settings,
@@ -26,6 +27,7 @@ const navItems = [
         icon: ShieldCheck,
         description: 'Approve client registrations'
     },
+    { title:'APM', href:'/apm', icon:Network, description:'Trace requests and monitor performance' },
     { title: 'Errors', href: '/errors', icon: Bug, description: 'Investigate exceptions and failed requests' },
     {
         title: 'Alerts',

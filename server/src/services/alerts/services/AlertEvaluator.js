@@ -6,7 +6,8 @@ const compare = (value, operator, threshold) => ({
 }[operator]);
 
 export class AlertEvaluator {
-    constructor({ alertRepository, apiHitRepository, logger }) {
+    constructor({ alertRepository, apiHitRepository, logger, regression }) {
+        this.regression = regression;
         this.alertRepository = alertRepository;
         this.apiHitRepository = apiHitRepository;
         this.logger = logger;
@@ -32,6 +33,11 @@ export class AlertEvaluator {
     }
 
     async evaluateRule(rule) {
+        if (rule.metric === 'apm_regression') {
+            const delta = await this.regression(rule);
+            if (delta == null) return;
+            return this.transition(rule, delta);
+        }
         const metric = await this.apiHitRepository.getAlertWindowMetric(rule);
         const total = Number(metric.total_hits) || 0;
         const errors = Number(metric.error_hits) || 0;
@@ -42,6 +48,10 @@ export class AlertEvaluator {
                 : rule.metric === 'avg_latency'
                     ? Number(metric.avg_latency) || 0
                     : total === 0 ? 1 : 0;
+        return this.transition(rule, value);
+    }
+
+    async transition(rule, value) {
         const breached = compare(value, rule.operator, Number(rule.threshold));
         const openIncident = await this.alertRepository.findOpenIncident(rule.id);
         const message = `${rule.name}: ${rule.metric} is ${value.toFixed(2)} (threshold ${rule.operator} ${rule.threshold})`;

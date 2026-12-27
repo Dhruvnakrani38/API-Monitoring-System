@@ -75,6 +75,9 @@ export function capture(hit, status, eventId) {
         throw new AppError('Expected an error object', 400);
     }
     const context = {
+        ...(typeof hit.traceId === 'string' && /^(?!0+$)[a-f0-9]{32}$/.test(hit.traceId) &&
+            typeof hit.spanId === 'string' && /^(?!0+$)[a-f0-9]{16}$/.test(hit.spanId)
+            ? { traceId: hit.traceId, spanId: hit.spanId } : {}),
         correlationId: tag(hit.correlationId) || eventId,
         release: tag(hit.release), version: tag(hit.version),
     };

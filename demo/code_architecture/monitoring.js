@@ -50,11 +50,14 @@ const monitoringMiddleware = (options = {}) => {
             !/(?:^|[.:])(?:eyJ[\w-]*\.|sk_(?:live|test)_|ghp_|github_pat_|xox[baprs]-|(?:password|token|secret|authorization|api[_-]?key):)/i.test(incoming)
             ? incoming : randomUUID();
         res.setHeader('X-Correlation-ID', correlationId);
+        const ids = req.pulseTrace || {};
+        if (ids.traceId) res.setHeader('X-Trace-ID', ids.traceId);
         const startTime = Date.now();
 
         res.once('finish', () => {
             const error = res.locals.pulsewatchError;
             const monitoringData = {
+                traceId: ids.traceId, spanId: ids.spanId,
                 serviceName, endpoint: req.path, method: req.method, statusCode: res.statusCode,
                 latencyMs: Date.now() - startTime, correlationId,
                 release: options.release || process.env.PULSEWATCH_RELEASE,
