@@ -21,6 +21,21 @@ Open [the dashboard](http://127.0.0.1:5173/). Sign in as **localadmin** with the
 
 The local dashboard build uses the loopback API. Containers address each other by Compose name. Checks can target `http://demo:3002` and `http://api:5000`. Webhooks can target `http://inbox:5070`. The inbox accepts the paths `/slack`, `/discord` and `/webhook`. Do not put external credentials or customer data in this stack.
 
+## Local management and database connections
+
+Run `node --env-file=.env.pwlocal server/scripts/verify-local-services.mjs` from the project root with the server dependencies installed. It signs in to both management apps and reads from both databases. The password names below refer to the private file `.env.pwlocal`.
+
+| Service | Address on Windows | Account | Password setting |
+| --- | --- | --- | --- |
+| RabbitMQ Management | http://127.0.0.1:15672/ | local | PW_BROKER |
+| pgAdmin | http://127.0.0.1:8081/ | `PW_PGADMIN_EMAIL` | PW_PGADMIN |
+| PostgreSQL | 127.0.0.1 port 5432 | local | PW_POSTGRES |
+| MongoDB | 127.0.0.1 port 27018 | local | PW_MONGO |
+
+Use database `pw_local` for both stores. For MongoDB, authenticate against `admin`. In pgAdmin, expand **Servers** and open **PulseWatch Local**. Enter the PostgreSQL password when prompted. Inside Docker this connection uses host `postgres` on port 5432. RabbitMQ uses virtual host `/` and queue `local_hits`. Only its management site is published to Windows.
+
+Existing installations can run `node scripts/create-local-env.mjs --ensure-pgadmin` to add the missing pgAdmin settings once. The startup script does this automatically. All published ports bind to 127.0.0.1.
+
 ## Verify the build
 
 ```powershell

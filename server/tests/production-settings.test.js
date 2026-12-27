@@ -32,9 +32,19 @@ test('local secret generator creates distinct settings and refuses to overwrite 
         const file = join(dir, '.env.pwlocal');
         const settings = readFileSync(file, 'utf8');
         const values = settings.trim().split('\n').map(item => item.split('=')[1]);
-        assert.equal(new Set(values).size, 6);
+        assert.equal(new Set(values).size, 8);
         assert.ok(values.every(item => item.length >= 24));
         assert.notEqual(spawnSync(process.execPath, [generator]).status, 0);
         assert.equal(readFileSync(file, 'utf8'), settings);
+        const { writeFileSync } = await import('node:fs');
+        const previous = settings.split('PW_PGADMIN=')[0];
+        writeFileSync(file, previous);
+        const upgrade = () => spawnSync(process.execPath, [generator, '--ensure-pgadmin']).status;
+        assert.equal(upgrade(), 0);
+        const updated = readFileSync(file, 'utf8');
+        assert.ok(updated.startsWith(previous + 'PW_PGADMIN='));
+        assert.match(updated, /^PW_PGADMIN_EMAIL=admin-[a-f0-9]+@example\.com$/m);
+        assert.equal(upgrade(), 0);
+        assert.equal(readFileSync(file, 'utf8'), updated);
     } finally { rmSync(dir, { recursive: true }); }
 });

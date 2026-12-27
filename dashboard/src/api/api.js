@@ -5,7 +5,7 @@ import axios from 'axios';
  * Kaam: Environment variable (`VITE_API_BASE_URL`) ya relative `/api` path pick karta hai.
  * Usage: Vercel rewrite proxy ya custom backend URL set karne ke liye.
  */
-const API_BASE_URL = import.meta?.env?.VITE_API_BASE_URL ?? '/api';
+const API_BASE_URL = import.meta.env.VITE_API_BASE_URL || '/api';
 
 /**
  * ⚡ Axios Shared Instance

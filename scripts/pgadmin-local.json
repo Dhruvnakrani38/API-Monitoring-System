@@ -1,0 +1,13 @@
+{
+  "Servers": {
+    "1": {
+      "Name": "PulseWatch Local",
+      "Group": "Servers",
+      "Host": "postgres",
+      "Port": 5432,
+      "MaintenanceDB": "pw_local",
+      "Username": "local",
+      "SSLMode": "prefer"
+    }
+  }
+}
