@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url';
 import { createServer } from 'node:http';
 import { readiness } from './readiness.js';
 import { startScheduler } from '../synthetics/scheduler.js';
@@ -47,7 +48,7 @@ class EventConsumer {
         this._stopScheduler = null;
 
         this.isRunning = false;
-        this.health = { subscribed: false, heartbeat: null, lastEvaluation: null, lastDeliveryLagMs: null };
+        this.health = { subscribed: false, heartbeat: null, lastEvaluation: null, lastNotificationPoll: null, lastDeliveryLagMs: null };
         this.channel = null;
         this._stats = { processed: 0, failed: 0, retried: 0, dlqRouted: 0, lastProcessedAt: null };
         this._poisonMessages = new Map(); // Message failure counter for Dead-Letter Queue routing
@@ -80,7 +81,8 @@ class EventConsumer {
             this.isRunning = true;
             await alertsContainer.repositories.alertRepository.ensureSchema();
             this._stopNotifications = alertsContainer.services.notificationDispatcher.start(
-                alertsContainer.repositories.alertRepository, this._logger);
+                alertsContainer.repositories.alertRepository, this._logger,
+                () => { this.health.lastNotificationPoll = Date.now(); });
             let evaluating = false;
             const evaluate = async () => {
                 if (evaluating) return;
@@ -174,7 +176,8 @@ class EventConsumer {
 
     async _reconnect() {
         try {
-            await new Promise(resolve => setTimeout(resolve, 5000))
+            await new Promise(resolve => setTimeout(resolve, 5000));
+            if (!this.isRunning) return;
             this.channel = await this._rabbitmq.connect()
             const prefetch = this._config.consumer?.prefetch || 10;
             this.channel.prefetch(prefetch);
@@ -285,7 +288,7 @@ class EventConsumer {
         const retry = isRetryable(error) && this._retryStrategy.shouldRetry(retryCount);
         const options = retry
             ? { retryCount, delay: this._retryStrategy.delay(retryCount) }
-            : { error, reason: retryCount >= this._retryStrategy.maxRetries ? 'MAX_RETRIES_EXCEEDED' : 'NON_RETRYABLE' };
+            : { reason: retryCount >= this._retryStrategy.maxRetries ? 'MAX_RETRIES_EXCEEDED' : 'NON_RETRYABLE' };
         await transferDelivery(channel, this._config.rabbitmq.queue, msg, options);
         if (retry) this._stats.retried++;
         else this._stats.dlqRouted++;
@@ -302,6 +305,7 @@ class EventConsumer {
             ]);
         } catch (error) {
             this._logger.error('Error stopping consumer:', error);
+            throw error;
         }
     }
 }
@@ -335,6 +339,8 @@ const consumer = new EventConsumer({
 export const checkReadiness = readiness({ mongodb, postgres, rabbitmq,
     queue: config.rabbitmq.queue, worker: () => consumer.health });
 
+const standalone = process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url;
+
 async function startConsumerWithRetry() {
     const startupRetry = new RetryStrategy({ maxRetries: 5, baseDelayMs: 5000, maxDelayMs: 30_000 });
     let attempt = 0;
@@ -351,10 +357,8 @@ async function startConsumerWithRetry() {
 
             if (!startupRetry.shouldRetry(attempt)) {
                 logger.error('Max retries reached for consumer startup');
-                if (process.argv[1] && (process.argv[1].includes('consumer.js') || process.argv[1].includes('consumer'))) {
-                    process.exit(1);
-                }
-                return;
+                // A permanently unsubscribed process cannot recover without a restart.
+                process.exit(1);
             }
 
             await startupRetry.wait(attempt - 1);
@@ -362,38 +366,22 @@ async function startConsumerWithRetry() {
     }
 }
 
-process.on('SIGINT', async () => {
-    logger.info('Received SIGINT, shutting down gracefully...');
-    await consumer.stop();
-    process.exit(0);
-});
-
-process.on('SIGTERM', async () => {
-    logger.info('Received SIGTERM, shutting down gracefully...');
-    await consumer.stop();
-    process.exit(0);
-});
-
-process.on('uncaughtException', (error) => {
-    logger.error('Uncaught exception:', error);
-    if (process.argv[1] && (process.argv[1].includes('consumer.js') || process.argv[1].includes('consumer'))) {
+if (standalone) {
+    const shutdown = async () => {
+        await consumer.stop();
+        process.exit(0);
+    };
+    process.once('SIGINT', shutdown);
+    process.once('SIGTERM', shutdown);
+    process.on('uncaughtException', error => {
+        logger.error('Worker crashed', error);
         process.exit(1);
-    }
-});
-
-process.on('unhandledRejection', (reason, promise) => {
-    logger.error('Unhandled promise rejection at:', promise, 'reason:', reason);
-    if (process.argv[1] && (process.argv[1].includes('consumer.js') || process.argv[1].includes('consumer'))) {
-        process.exit(1);
-    }
-});
-
-if (process.argv[1] && (process.argv[1].includes('consumer.js') || process.argv[1].includes('consumer'))) {
+    });
     createServer(async (_req, res) => {
         const report = await checkReadiness();
         res.writeHead(report.ready ? 200 : 503, { 'Content-Type': 'application/json' });
         res.end(JSON.stringify(report));
-    }).listen(5001, '127.0.0.1');
+    }).listen(Number(process.env.PW_WORKER_HEALTH_PORT || 5001), '127.0.0.1');
     startConsumerWithRetry();
 }
 

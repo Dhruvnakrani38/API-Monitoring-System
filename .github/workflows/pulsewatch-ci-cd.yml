@@ -1,6 +1,7 @@
 name: PulseWatch CI/CD Pipeline & Synthetic Verification Gate
 
 on:
+  workflow_dispatch:
   push:
     branches: [ "main", "phase-1" ]
   pull_request:
@@ -8,7 +9,7 @@ on:
 
 jobs:
   backend-ci:
-    name: Backend Service CI
+    name: Backend CI and local revision verification
     runs-on: ubuntu-latest
     services:
       mongo:
@@ -37,7 +38,7 @@ jobs:
       - name: Setup Node.js Environment
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: server/package-lock.json
 
@@ -63,7 +64,7 @@ jobs:
       - name: Setup Node.js Environment
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           cache: 'npm'
           cache-dependency-path: dashboard/package-lock.json
 
@@ -79,21 +80,21 @@ jobs:
           npm run build
 
   synthetic-verification-gate:
-    name: Post-Deployment Synthetic Health Gate
+    name: Verify an explicitly configured staging release
     needs: [backend-ci, frontend-ci]
+    if: github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
-    if: github.ref == 'refs/heads/main' || github.ref == 'refs/heads/phase-1'
+    environment: staging
     steps:
-      - name: Checkout Repository
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js Environment
-        uses: actions/setup-node@v4
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
         with:
-          node-version: '20'
-
-      - name: Run PulseWatch Synthetic Verification Gate
+          node-version: '22'
+      - name: Check the revision before triggering synthetic checks
         env:
-          PULSEWATCH_URL: ${{ secrets.PULSEWATCH_URL || 'https://api-monitoring-system-production-b5ad.up.railway.app' }}
+          PULSEWATCH_URL: ${{ secrets.PULSEWATCH_URL }}
           PULSEWATCH_TOKEN: ${{ secrets.PULSEWATCH_TOKEN }}
-        run: node scripts/pulsewatch-ci.js
+          PW_EXPECTED_REVISION: ${{ github.sha }}
+        run: |
+          test -n "$PULSEWATCH_URL"
+          node scripts/pulsewatch-ci.js

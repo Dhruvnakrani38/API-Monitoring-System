@@ -27,7 +27,7 @@ function confirmations(channel) {
     return pending.get(channel);
 }
 
-export async function transferDelivery(channel, queue, msg, { delay, retryCount, reason, error }) {
+export async function transferDelivery(channel, queue, msg, { delay, retryCount, reason }) {
     const retry = delay != null;
     const destination = queue + (retry ? '.retry' : '.dlq');
     const id = randomUUID();
@@ -44,7 +44,7 @@ export async function transferDelivery(channel, queue, msg, { delay, retryCount,
             ...(retry ? {
                 'x-retry-count': retryCount + 1, 'x-retry-timestamp': Date.now(), 'x-retry-delay': delay,
             } : {
-                'x-dlq-reason': reason, 'x-dlq-error': error.message, 'x-dlq-timestamp': Date.now(),
+                'x-dlq-reason': reason, 'x-dlq-timestamp': Date.now(),
             }),
         },
     };

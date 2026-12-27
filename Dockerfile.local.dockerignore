@@ -1,0 +1,8 @@
+**
+!server/package*.json
+!server/src/**
+!server/scripts/**
+!demo/code_architecture/package*.json
+!demo/code_architecture/server.js
+!demo/code_architecture/monitoring.js
+!dashboard/dist/**

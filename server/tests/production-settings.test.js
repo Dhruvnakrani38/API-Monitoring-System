@@ -18,3 +18,23 @@ test('production refuses missing credentials and allows explicit connection sett
         assert.ok(line.includes('$' + '{') && line.includes(':?'));
     }
 });
+
+test('local secret generator creates distinct settings and refuses to overwrite existing values', async () => {
+    const { mkdtempSync, mkdirSync, copyFileSync, rmSync } = await import('node:fs');
+    const { join } = await import('node:path');
+    const { tmpdir } = await import('node:os');
+    const dir = mkdtempSync(join(tmpdir(), 'pw-local-'));
+    try {
+        mkdirSync(join(dir, 'scripts'));
+        const generator = join(dir, 'scripts', 'create-local-env.mjs');
+        copyFileSync(new URL('../../scripts/create-local-env.mjs', import.meta.url), generator);
+        assert.equal(spawnSync(process.execPath, [generator]).status, 0);
+        const file = join(dir, '.env.pwlocal');
+        const settings = readFileSync(file, 'utf8');
+        const values = settings.trim().split('\n').map(item => item.split('=')[1]);
+        assert.equal(new Set(values).size, 6);
+        assert.ok(values.every(item => item.length >= 24));
+        assert.notEqual(spawnSync(process.execPath, [generator]).status, 0);
+        assert.equal(readFileSync(file, 'utf8'), settings);
+    } finally { rmSync(dir, { recursive: true }); }
+});

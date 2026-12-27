@@ -40,9 +40,11 @@ The monitoring-flow test exercises the full Express, RabbitMQ, MongoDB and Postg
 
 ## Deployment notes
 
+See the [production rollout and recovery guide](PRODUCTION_READINESS.md) for the incident migration, notification tests, readiness checks, destination approvals and database restore drill.
+
 - Start the updated API and workers together. Startup adds a PostgreSQL event ID table, scheduling columns, a MongoDB pending-work index and a durable RabbitMQ retry queue. Keep API and worker time zones consistent with historical SQL buckets.
 - New raw hits record pending work until the SQL transaction succeeds. A worker checks every 10 seconds for work at least one minute old, in batches of 100. Historical records without a pending marker stay untouched. Existing discrepancies need a separate reconciliation plan.
 - The SQL event ID table grows by one row per new event. Size it for the expected volume and replay horizon. Removing IDs too early can allow duplicate increments.
 - Raw hits expire after 30 days. Older partial hours may be incomplete. The API flags those dashboard ranges and withholds SLA compliance beyond retention.
 - Enabled journeys now run automatically. Review any existing journeys that send requests with side effects before rollout. A job becomes eligible after its configured interval since completion. Polling runs once per second with up to five jobs of each type per worker.
-- The verification gate on main and phase-1 requires a valid PULSEWATCH_TOKEN and at least one enabled check in scope. Configure PULSEWATCH_URL for the intended verification environment. The CLI makes real requests to the target and runs its enabled synthetic checks.
+- Push and pull request checks verify a temporary local API against the checked-out revision. The optional staging workflow runs manually with an explicit PULSEWATCH_URL and PULSEWATCH_TOKEN. The target must advertise the expected PW_REVISION and have an enabled check.

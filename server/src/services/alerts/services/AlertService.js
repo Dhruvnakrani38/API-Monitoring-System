@@ -3,6 +3,14 @@ const METRICS = new Set(['error_rate', 'error_count', 'avg_latency', 'no_data'])
 const OPERATORS = new Set(['>', '>=', '<', '<=']);
 const SEVERITIES = new Set(['info', 'warning', 'critical']);
 
+// The dashboard only needs channel presence. The worker reads the original row directly.
+function publicRule(rule) {
+    if (!rule) return rule;
+    const { slack_webhook_url, discord_webhook_url, webhook_url, ...fields } = rule;
+    return { ...fields, slack_webhook_url: Boolean(slack_webhook_url),
+        discord_webhook_url: Boolean(discord_webhook_url), webhook_url: Boolean(webhook_url) };
+}
+
 export class AlertService {
     constructor({ repository, notificationDispatcher }) {
         this.repository = repository;
@@ -36,16 +44,16 @@ export class AlertService {
         return rule;
     }
 
-    listRules(clientId) { return this.repository.listRules(clientId); }
+    async listRules(clientId) { return (await this.repository.listRules(clientId)).map(publicRule); }
     listIncidents(clientId, status) { return this.repository.listIncidents(clientId, status); }
 
     async createRule(clientId, input, createdBy) {
         const rule = this.validateRule(input);
-        return this.repository.createRule({ ...rule, clientId, createdBy, enabled: rule.enabled ?? true, severity: rule.severity || 'warning' });
+        return publicRule(await this.repository.createRule({ ...rule, clientId, createdBy, enabled: rule.enabled ?? true, severity: rule.severity || 'warning' }));
     }
 
     async updateRule(id, clientId, input) {
-        return this.repository.updateRule(id, clientId, this.validateRule(input, true));
+        return publicRule(await this.repository.updateRule(id, clientId, this.validateRule(input, true)));
     }
 
     deleteRule(id, clientId) { return this.repository.deleteRule(id, clientId); }

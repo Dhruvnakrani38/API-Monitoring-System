@@ -108,9 +108,12 @@ export class AlertRepository {
     async claimNotifications() {
         // Keep trigger and recovery ordered independently for each destination.
         const result = await this.postgres.query(`
-            WITH due AS (
+            WITH exhausted AS (
+                UPDATE alert_outbox SET failed_at=now(), lease_until=NULL
+                WHERE attempts>=6 AND lease_until<=now() AND failed_at IS NULL AND delivered_at IS NULL
+            ), due AS (
                 SELECT o.id FROM alert_outbox o
-                WHERE o.delivered_at IS NULL AND o.failed_at IS NULL AND o.due_at <= now()
+                WHERE o.delivered_at IS NULL AND o.failed_at IS NULL AND o.due_at <= now() AND o.attempts < 6
                   AND (o.lease_until IS NULL OR o.lease_until <= now())
                   AND NOT EXISTS (
                     SELECT 1 FROM alert_outbox prior WHERE prior.rule_id=o.rule_id AND prior.channel=o.channel
@@ -157,9 +160,9 @@ export class AlertRepository {
                 threshold = COALESCE($6, threshold), window_minutes = COALESCE($7, window_minutes),
                 service_name = COALESCE($8, service_name), endpoint = COALESCE($9, endpoint),
                 severity = COALESCE($10, severity), enabled = COALESCE($11, enabled),
-                slack_webhook_url = COALESCE($12, slack_webhook_url),
-                discord_webhook_url = COALESCE($13, discord_webhook_url),
-                webhook_url = COALESCE($14, webhook_url),
+                slack_webhook_url = CASE WHEN $15 THEN $12 ELSE slack_webhook_url END,
+                discord_webhook_url = CASE WHEN $16 THEN $13 ELSE discord_webhook_url END,
+                webhook_url = CASE WHEN $17 THEN $14 ELSE webhook_url END,
                 updated_at = CURRENT_TIMESTAMP
                 WHERE id = $1 AND client_id = $2 RETURNING *`,
             values: [
@@ -168,7 +171,9 @@ export class AlertRepository {
                 changes.endpoint, changes.severity, changes.enabled,
                 changes.slackWebhookUrl !== undefined ? changes.slackWebhookUrl : null,
                 changes.discordWebhookUrl !== undefined ? changes.discordWebhookUrl : null,
-                changes.webhookUrl !== undefined ? changes.webhookUrl : null
+                changes.webhookUrl ?? null,
+                changes.slackWebhookUrl !== undefined, changes.discordWebhookUrl !== undefined,
+                changes.webhookUrl !== undefined
             ],
         });
         return result.rows[0] || null;
@@ -195,7 +200,13 @@ export class AlertRepository {
         }
         const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
         return (await this.postgres.query({
-            text: `SELECT i.*, r.name AS rule_name, r.metric, r.severity
+            text: `SELECT i.*, r.name AS rule_name, r.metric, r.severity,
+                     COALESCE((SELECT json_agg(json_build_object(
+                        'channel', channel, 'transition', transition, 'attempts', attempts,
+                        'statusCode', last_status, 'deliveredAt', delivered_at, 'failedAt', failed_at,
+                        'state', CASE WHEN delivered_at IS NOT NULL THEN 'delivered'
+                                      WHEN failed_at IS NOT NULL THEN 'failed' ELSE 'pending' END
+                     ) ORDER BY id) FROM alert_outbox WHERE incident_id=i.id), '[]'::json) AS deliveries
                    FROM alert_incidents i JOIN alert_rules r ON r.id = i.rule_id
                    ${where} ORDER BY i.last_seen_at DESC LIMIT 200`,
             values,

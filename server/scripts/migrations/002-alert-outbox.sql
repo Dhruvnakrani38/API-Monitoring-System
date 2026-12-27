@@ -16,6 +16,9 @@ CREATE TABLE IF NOT EXISTS alert_outbox (
 CREATE INDEX IF NOT EXISTS alert_outbox_due ON alert_outbox(due_at, id)
     WHERE delivered_at IS NULL AND failed_at IS NULL;
 
+CREATE INDEX IF NOT EXISTS alert_outbox_order ON alert_outbox(rule_id, channel, id)
+    WHERE delivered_at IS NULL AND failed_at IS NULL;
+
 -- The incident change and its delivery intents commit together. Keep URLs only on the rule.
 CREATE OR REPLACE FUNCTION queue_alert_transition() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN

@@ -7,6 +7,7 @@ try {
     if (!response.ok || !ready) throw new Error();
     const { mongoDB, postgreSQL, rabbitMQ, processor } = checks;
     if (rabbitMQ.deadLetters || postgreSQL.failedNotifications || mongoDB.pendingSummaryAgeMs > 60000 ||
+        postgreSQL.oldestOverdueMs > 60000 || rabbitMQ.observedBacklogMs > 60000 ||
         (rabbitMQ.depth && processor.lastDeliveryLagMs > 60000)) {
         console.error('Monitoring backlog or failed deliveries');
         process.exitCode = 2;

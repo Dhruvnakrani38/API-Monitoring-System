@@ -19,9 +19,10 @@ test('dependency failures, hangs, stale worker and recovery, without error detai
             return { checkQueue: () => ({ consumerCount: 1, messageCount: 2 }) };
         } },
         worker: () => ({ subscribed: fault !== 'cancel', heartbeat: fault === 'heartbeat' ? 0 : Date.now(),
+            lastNotificationPoll: fault === 'poll' ? 0 : Date.now(),
             lastEvaluation: fault === 'evaluation' ? 0 : Date.now() }),
     }, 30);
-    for (const outage of ['mongo', 'pg', 'mq', 'cancel', 'heartbeat', 'evaluation', 'hang']) {
+    for (const outage of ['mongo', 'pg', 'mq', 'cancel', 'heartbeat', 'evaluation', 'poll', 'hang']) {
         fault = outage;
         const report = await ready();
         assert.equal(report.ready, false, fault);

@@ -1,0 +1,86 @@
+import assert from 'node:assert/strict';
+import { randomUUID } from 'node:crypto';
+import { setTimeout as sleep } from 'node:timers/promises';
+import { execFileSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+
+const api = 'http://127.0.0.1:5000';
+const demo = 'http://127.0.0.1:3002/api/demo/endpoint-1';
+const inbox = 'http://127.0.0.1:5070';
+const url = 'http://demo:3002/api/demo/endpoint-1';
+const password = process.env.PW_LOCAL_PASSWORD;
+const apiKey = process.env.PW_DEMO_KEY;
+assert.ok(password && apiKey, 'Use node --env-file=.env.pwlocal scripts/verify-local.mjs');
+const get = async target => {
+    const res = await fetch(target, { redirect: 'error', signal: AbortSignal.timeout(6000) });
+    assert.ok(res.ok, 'Local dependency unavailable');
+    return res.json();
+};
+async function until(check) {
+    for (let i=0; i<55; i++) {
+        if (await check()) return;
+        await sleep(1000);
+    }
+    throw new Error('Local verification timed out');
+}
+let token;
+async function request(path, body, method = body ? 'POST' : 'GET') {
+    const res = await fetch(api + '/api/' + path, { method, redirect: 'error', signal: AbortSignal.timeout(10000),
+        headers: { 'Content-Type': 'application/json', ...(token && { Authorization: 'Bearer ' + token }),
+            ...(path === 'hit' && { 'x-api-key': apiKey }) }, body: body && JSON.stringify(body) });
+    assert.ok(res.ok, path + ' returned ' + res.status);
+    return (await res.json()).data;
+}
+const ready = await get(api + '/ready');
+assert.ok(ready.ready && ready.checks.rabbitMQ.consumers >= 2);
+assert.match(await (await fetch('http://127.0.0.1:5173/')).text(), /id="root"/);
+token = (await request('auth/login', { username: 'localadmin', password })).token;
+assert.ok(token);
+const checks = await request('synthetics');
+if (!checks.some(c => c.name === 'Local demo availability')) {
+    await request('synthetics', { name: 'Local demo availability', url, intervalSeconds: 60 });
+}
+const journeys = await request('journeys');
+const journey = journeys.find(j => j.name === 'Local demo journey') || await request('journeys', {
+    name: 'Local demo journey', steps: [{ name: 'First', url }, { name: 'Second', url: url.replace('endpoint-1','endpoint-2') }]
+});
+assert.equal((await request('journeys/' + journey.id + '/run', {})).success, true);
+assert.ok((await get(demo)).success);
+await until(async () => (await request('analytics/dashboard')).stats.totalHits > 0);
+console.log('Dashboard, two consumers, login, real demo ingestion, check and journey verified');
+if (process.argv.includes('--gate')) {
+    const revision = execFileSync('git', ['rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+    execFileSync(process.execPath, [fileURLToPath(new URL('pulsewatch-ci.js', import.meta.url))], {
+        env: { ...process.env, PW_EXPECTED_REVISION: revision, PULSEWATCH_TOKEN: token, PULSEWATCH_URL: api,
+            PULSEWATCH_CLIENT_ID: '' }, stdio: 'inherit'
+    });
+    process.exit(0);
+}
+if (process.argv.includes('--smoke')) process.exit(0);
+const serviceName = 'local-probe-' + randomUUID();
+const rule = await request('alerts/rules', {
+    name: serviceName, serviceName, metric: 'no_data', operator: '>', threshold: 0, windowMinutes: 5,
+    slackWebhookUrl: 'http://inbox:5070/slack', discordWebhookUrl: 'http://inbox:5070/discord',
+    webhookUrl: 'http://inbox:5070/webhook'
+});
+async function receipts(transition) {
+    const incidents = (await request('alerts/incidents')).filter(r => r.rule_id === rule.id);
+    assert.ok(incidents.length <= 1, 'Duplicate incident');
+    const delivered = incidents[0]?.deliveries.filter(d => d.transition === transition && d.state === 'delivered');
+    if (delivered?.length !== 3) return false;
+    const events = await get(inbox);
+    for (const channel of ['slack','discord','webhook']) {
+        assert.equal(events.filter(e => e.time >= since && e.event === transition && e.channel === channel).length, 1);
+    }
+    return true;
+}
+const since = Date.now() - 1000;
+try {
+    await until(() => receipts('triggered'));
+    console.log('One incident, Slack, Discord and webhook triggers received locally');
+    await request('hit', { serviceName, endpoint: '/recovery', method: 'GET', latencyMs: 15, statusCode: 200 });
+    await until(() => receipts('resolved'));
+    console.log('All three recovery receipts confirmed');
+} finally {
+    await request('alerts/rules/' + rule.id, undefined, 'DELETE');
+}

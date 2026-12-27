@@ -23,7 +23,7 @@ import syntheticRouter from './services/synthetics/routes/syntheticRoutes.js';
 import journeyRouter from './services/synthetics/routes/journeyRoutes.js';
 import syntheticsContainer from './services/synthetics/Dependencies/dependencies.js';
 import processorContainer from './services/processor/Dependencies/dependencies.js';
-import { startConsumerWithRetry, checkReadiness } from './services/processor/consumer.js';
+import consumer, { startConsumerWithRetry, checkReadiness } from './services/processor/consumer.js';
 import passport from 'passport';
 
 /**
@@ -63,6 +63,8 @@ app.use(requestLogger);
  */
 app.get('/ready', async (_req, res) => {
     const report = await checkReadiness();
+    const revision = process.env.PW_REVISION;
+    if (/^[a-f0-9]{40}$/.test(revision || '')) report.revision = revision;
     res.set('Cache-Control', 'no-store').status(report.ready ? 200 : 503).json(report);
 });
 
@@ -196,9 +198,7 @@ async function startServer() {
                 logger.info("HTTP server closed");
 
                 try {
-                    await mongodb.disconnect();
-                    await postgres.close();
-                    await rabbitmq.close();
+                    await consumer.stop();
                     logger.info('All connections closed, exiting process');
                     process.exit(0);
                 } catch (error) {

@@ -1,4 +1,5 @@
 import test from 'node:test';
+import { rampIngest } from './local-capacity.js';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
@@ -15,7 +16,13 @@ const { PW_TEST_MONGO_URL, PW_TEST_PG_URL, PW_TEST_AMQP_URL } = process.env;
 const skip = !PW_TEST_MONGO_URL || !PW_TEST_PG_URL || !PW_TEST_AMQP_URL;
 
 test('live API login, ingest, queue, databases, dashboard, journeys and verification gate',
-    { skip, timeout: 60000 }, async t => {
+    { skip, timeout: process.env.PW_LOCAL_MAX === '1' ? 300000 : 60000 }, async t => {
+        const loadTest = process.env.PW_LOCAL_MAX === '1';
+        if (loadTest) {
+            for (const url of [PW_TEST_MONGO_URL, PW_TEST_PG_URL, PW_TEST_AMQP_URL]) {
+                assert.equal(new URL(url).hostname, '127.0.0.1');
+            }
+        }
         const name = 'test_' + randomUUID().replaceAll('-', '');
         const cleanup = [];
         t.after(async () => {
@@ -39,11 +46,13 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         const port = server.address().port;
         server.close();
         const origin = 'http://127.0.0.1:' + port;
+        const revision = process.env.GITHUB_SHA || '1'.repeat(40);
         const child = spawn(process.execPath, ['src/server.js'], {
             cwd: fileURLToPath(new URL('../', import.meta.url)),
             env: {
-                ...process.env, NODE_ENV: 'test', PORT: String(port), JWT_SECRET: randomUUID(),
+                ...process.env, PW_REVISION: revision, NODE_ENV: 'test', PORT: String(port), JWT_SECRET: randomUUID(),
                 MONGO_URI: PW_TEST_MONGO_URL, MONGO_DB_NAME: name, DATABASE_URL: pgUrl.href, PG_SSL: 'false',
+                ...(loadTest && { RATE_LIMIT_MAX_REQUESTS: '100000', RATE_LIMIT_WINDOW_MS: '60000' }),
                 RABBITMQ_URL: PW_TEST_AMQP_URL, RABBITMQ_QUEUE: name,
             },
             stdio: ['ignore', 'pipe', 'pipe'],
@@ -69,7 +78,7 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         await until(() => logs.includes('Event consumer is running'));
         await until(async () => (await fetch(origin + '/ready')).ok);
         const { checks } = await (await fetch(origin + '/ready')).json();
-        assert.ok(checks.processor.lastEvaluation && checks.processor.heartbeat);
+        assert.ok(checks.processor.lastEvaluation && checks.processor.heartbeat && checks.processor.lastNotificationPoll);
         assert.equal(checks.rabbitMQ.deadLetters, 0);
         assert.equal(checks.postgreSQL.failedNotifications, 0);
         const clientId = new mongoose.Types.ObjectId();
@@ -110,6 +119,15 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         await request('synthetics', { name: 'local', url });
         assert.equal((await request('synthetics/trigger-all', {})).status, 'passed');
 
+        const verify = async expected => {
+            const cli = spawn(process.execPath, [fileURLToPath(new URL('../../scripts/pulsewatch-ci.js', import.meta.url))],
+                { env: { ...process.env, PULSEWATCH_URL: origin, PULSEWATCH_TOKEN: token,
+                    PULSEWATCH_CLIENT_ID: '', PW_EXPECTED_REVISION: expected }, stdio: 'ignore' });
+            return (await once(cli, 'exit'))[0];
+        };
+        assert.equal(await verify('0'.repeat(40)), 1);
+        assert.equal(await verify(revision), 0);
+
         await request('alerts/rules', { name: 'private', metric: 'error_count', operator: '>', threshold: 10, windowMinutes: 5 });
         const other = new mongoose.Types.ObjectId();
         await db.collection('clients').insertOne({ _id: other, name: 'Other', slug: 'other', isActive: true });
@@ -123,6 +141,11 @@ test('live API login, ingest, queue, databases, dashboard, journeys and verifica
         assert.equal((await request('synthetics/trigger-all', { clientId: String(clientId) })).status, 'skipped');
         assert.equal((await request('analytics/dashboard')).stats.sla.status, 'no_data');
         assert.ok(!logs.includes(key) && !logs.includes(password) && !logs.includes(token));
+
+        if (loadTest) {
+            token = (await request('auth/login', { username, password })).token;
+            await rampIngest({ request, db, sql, origin });
+        }
 
         const probe = async () => {
             const monitor = spawn(process.execPath, [fileURLToPath(new URL('../scripts/check-ready.mjs', import.meta.url)), origin]);

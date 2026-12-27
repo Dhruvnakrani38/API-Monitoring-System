@@ -150,13 +150,14 @@ export class NotificationDispatcher {
         }));
     }
 
-    start(repository, logger) {
+    start(repository, logger, onPoll = () => {}) {
         let running = false;
         const poll = async () => {
             if (running) return;
             running = true;
             try {
                 await this.drain(repository);
+                onPoll();
             } catch (error) {
                 logger.error('Notification polling failed', { code: error.code });
             } finally {

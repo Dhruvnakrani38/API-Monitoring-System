@@ -15,7 +15,13 @@ export function authorizeTarget(input, method, webhook = false) {
     if (url.username || url.password || !['http:', 'https:'].includes(url.protocol)) {
         throw new AppError('Use an HTTP or HTTPS URL without embedded credentials', 400);
     }
-    if (process.env.NODE_ENV !== 'production') return;
+    if (process.env.NODE_ENV !== 'production') {
+        if (process.env.PW_LOCAL_ONLY === '1') {
+            const allowed = webhook ? ['http://inbox:5070'] : ['http://demo:3002', 'http://api:5000'];
+            if (!allowed.includes(url.origin)) throw new AppError('Destination outside the local stack', 403);
+        }
+        return;
+    }
     const list = webhook ? 'PW_WEBHOOK_ORIGINS' : 'PW_CHECK_ORIGINS';
     const write = !webhook && !['GET', 'HEAD'].includes(method);
     if (url.protocol !== 'https:' || !approved(list, url.origin) || (write && !approved('PW_WRITE_ORIGINS', url.origin))) {
